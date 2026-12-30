@@ -1,0 +1,219 @@
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
+    container_name: aph-his-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-aph_his_chat}
+    volumes:
+      - aph_pg_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-4022}:5432"
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 200
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aph} -d ${POSTGRES_DB:-aph_his_chat}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - aph_internal
+
+  redis:
+    image: ${REDIS_IMAGE:-redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe}
+    container_name: aph-his-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - aph_redis_data:/data
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-5022}:6379"
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 100
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - aph_internal
+
+  minio:
+    image: ${S3_IMAGE:-ghcr.io/rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620}
+    container_name: aph-his-minio
+    restart: unless-stopped
+    environment:
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ADDRESS: "0.0.0.0:9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+      RUSTFS_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
+    volumes:
+      - aph_minio_data:/data
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-6022}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-7022}:9001"
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aph_internal
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        RUST_IMAGE: ${RUST_BUILD_IMAGE:-rust:1.90-bookworm}
+    container_name: aph-his-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-aph}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-aph_his_chat}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      JWT_TTL_HOURS: ${JWT_TTL_HOURS:-12}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:1022,http://127.0.0.1:1022,https://localhost:8022,https://127.0.0.1:8022,http://localhost:2022,http://127.0.0.1:2022}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-admin@mapims.local}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?BOOTSTRAP_ADMIN_PASSWORD must be set in .env}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-APH System Admin}
+      BOOTSTRAP_RESET_ADMIN_PASSWORD: ${BOOTSTRAP_RESET_ADMIN_PASSWORD:-false}
+      ALLOW_SELF_REGISTRATION: ${ALLOW_SELF_REGISTRATION:-false}
+      EMR_BASE_URL: ${EMR_BASE_URL:-https://emr.mapims.edu.in/BB15SE}
+      EMR_LAN_BASE_URL: ${EMR_LAN_BASE_URL:-http://192.168.103.37/BB15SE}
+      EMR_USERNAME: ${EMR_USERNAME:-}
+      EMR_PASSWORD: ${EMR_PASSWORD:-}
+      EMR_LOG_OPT: ${EMR_LOG_OPT:-2}
+      HIS_TIMEOUT_SECS: ${HIS_TIMEOUT_SECS:-45}
+      ORIGINAL_PATIENT_TYPES: ${ORIGINAL_PATIENT_TYPES:-1,2,3,4,6,10,52}
+      ZPATIENT_TYPE_ID: ${ZPATIENT_TYPE_ID:-62}
+      HOSPITAL_TIMEZONE: Asia/Kolkata
+      AI_PRIMARY_PROVIDER: ${AI_PRIMARY_PROVIDER:-freeai}
+      AI_PROVIDER_ORDER: ${AI_PROVIDER_ORDER:-freeai,groq,gemini}
+      AI_LOCAL_ONLY_MODE: ${AI_LOCAL_ONLY_MODE:-false}
+      AI_TEMPERATURE: ${AI_TEMPERATURE:-0.2}
+      AI_MAX_TOKENS: ${AI_MAX_TOKENS:-2048}
+      AI_MAX_TOOL_ITERATIONS: ${AI_MAX_TOOL_ITERATIONS:-6}
+      AI_REQUEST_TIMEOUT_SECS: ${AI_REQUEST_TIMEOUT_SECS:-45}
+      AI_TOOL_TIMEOUT_SECS: ${AI_TOOL_TIMEOUT_SECS:-35}
+      AI_PHI_RETENTION_DAYS: ${AI_PHI_RETENTION_DAYS:-90}
+      AI_REDACT_PHI_FOR_CLOUD: ${AI_REDACT_PHI_FOR_CLOUD:-false}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      FREEAI_BASE_URL: ${FREEAI_BASE_URL:-https://www.freeai.com/api/v1}
+      FREEAI_API_KEY: ${FREEAI_API_KEY:-}
+      FREEAI_TOOL_MODEL: ${FREEAI_TOOL_MODEL:-cheaperinference/toolcall}
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-openai/gpt-oss-120b}
+      LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-}
+      LOCAL_LLM_API_KEY: ${LOCAL_LLM_API_KEY:-local}
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-openai/gpt-oss-120b}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      WEB_SEARCH_URL: ${WEB_SEARCH_URL:-https://html.duckduckgo.com/html/}
+      WEB_FETCH_ALLOWLIST: ${WEB_FETCH_ALLOWLIST:-}
+      IMAGE_GEN_BASE_URL: ${IMAGE_GEN_BASE_URL:-}
+      IMAGE_GEN_API_KEY: ${IMAGE_GEN_API_KEY:-}
+      IMAGE_GEN_MODEL: ${IMAGE_GEN_MODEL:-gpt-image-1}
+      EMAIL_API_URL: ${EMAIL_API_URL:-}
+      EMAIL_API_KEY: ${EMAIL_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-no-reply@mapims.local}
+      WATI_BASE_URL: ${WATI_BASE_URL:-}
+      WATI_API_KEY: ${WATI_API_KEY:-}
+      SMS_GATEWAY_URL: ${SMS_GATEWAY_URL:-}
+      SMS_API_KEY: ${SMS_API_KEY:-}
+      SMS_SENDER: ${SMS_SENDER:-MAPIMS}
+      CALENDAR_API_URL: ${CALENDAR_API_URL:-}
+      CALENDAR_API_KEY: ${CALENDAR_API_KEY:-}
+      SARVAM_API_URL: ${SARVAM_API_URL:-}
+      SARVAM_API_KEY: ${SARVAM_API_KEY:-}
+      TTS_MODEL: ${TTS_MODEL:-bulbul:v2}
+      STT_BASE_URL: ${STT_BASE_URL:-}
+      STT_API_KEY: ${STT_API_KEY:-}
+      STT_MODEL: ${STT_MODEL:-whisper-large-v3-turbo}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_PUBLIC_ENDPOINT: http://127.0.0.1:${MINIO_PORT:-6022}
+      MINIO_BUCKET: ${MINIO_BUCKET:-aph-chat-attachments}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
+      RUST_LOG: ${RUST_LOG:-info,tower_http=info}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-3022}:8080"
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 256
+    networks:
+      - aph_internal
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: aph-his-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-2022}:8080"
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    networks:
+      - aph_internal
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0}
+    container_name: aph-his-nginx
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - frontend
+    ports:
+      - "${PUBLIC_BIND:-0.0.0.0}:${PUBLIC_PORT:-1022}:8080"
+      - "${PUBLIC_BIND:-0.0.0.0}:${PUBLIC_HTTPS_PORT:-8022}:8443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/aph-routes.inc:/etc/nginx/conf.d/aph-routes.inc:ro
+      - ${TLS_CERT_DIR:-./infra/nginx/certs}:/etc/nginx/certs:ro
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aph_internal
+
+volumes:
+  aph_pg_data:
+  aph_redis_data:
+  aph_minio_data:
+
+networks:
+  aph_internal:
+    driver: bridge

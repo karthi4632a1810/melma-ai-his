@@ -1,0 +1,14 @@
+{
+  "name": "melma-chat",
+  "version": "1.0.0",
+  "description": "Melma — a streaming multi-provider AI chat app with automatic fallback across Free AI, Groq, and Gemini.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node --watch server.mjs"
+  }
+}

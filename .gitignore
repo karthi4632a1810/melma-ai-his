@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build outputs
+backend/target/
+frontend/dist/
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Backups & logs
+backups/
+EXPORTS/
+infra/nginx/certs/
+*.sql.gz
+*.log
+.DS_Store
+Thumbs.db
+
+# Python & TypeScript caches
+__pycache__/
+*.pyc
+*.tsbuildinfo
