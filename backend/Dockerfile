@@ -22,6 +22,7 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system aph \
     && useradd --system --gid aph --home-dir /app --shell /usr/sbin/nologin aph

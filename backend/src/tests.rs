@@ -744,3 +744,32 @@ fn test_chat_attachment_validation_and_extraction() {
     assert_eq!(ikind, "image");
     assert!(ipreview.is_none());
 }
+
+#[test]
+fn test_pdf_junk_guard_and_attachment_patient_override() {
+    use crate::ai::integrations::{
+        attachment_differs_from_active_patient, extract_patient_identifiers_from_attachment,
+        looks_like_pdf_junk,
+    };
+
+    // Real corrupted FlateDecode artifact from the reported bug must be rejected.
+    let junk = "<</Title (Summary Preview)\n:hhhhhhhhhhhhhhhhhhhh\n<</Filter /FlateDecode\n<</Filter /FlateDecode";
+    assert!(looks_like_pdf_junk(junk));
+    assert!(looks_like_pdf_junk("tiny"));
+
+    let clean_pdf_text = "Adhiparasakthi Hospitals\nDISCHARGE SUMMARY\nPATIENT\nMrs.ARUNA W/O LATE NANJAPPA SHETTY\nUHID\n6265955\nIP NUMBER\nIP07043293\nFINAL DIAGNOSIS\nCOMPOUND GRADE 1 FRACTURE OF LEFT DISTAL FEMUR";
+    assert!(!looks_like_pdf_junk(clean_pdf_text));
+
+    // Extract IP from filename even if text were unavailable.
+    let fn_only = extract_patient_identifiers_from_attachment("IP07043293-summary.pdf", None);
+    assert_eq!(fn_only.ip_nos, vec!["IP07043293"]);
+    assert!(attachment_differs_from_active_patient(&fn_only, Some("6267325"), Some("IP07043377")));
+
+    // Extract UHID, IP, and patient name from multiline discharge summary header.
+    let full = extract_patient_identifiers_from_attachment("IP07043293-summary.pdf", Some(clean_pdf_text));
+    assert_eq!(full.ip_nos, vec!["IP07043293"]);
+    assert_eq!(full.uhids, vec!["6265955"]);
+    assert!(full.patient_names.iter().any(|n| n.to_ascii_uppercase().contains("ARUNA")), "got: {:?}", full.patient_names);
+    assert!(attachment_differs_from_active_patient(&full, Some("6267325"), Some("IP07043377")));
+    assert!(!attachment_differs_from_active_patient(&full, Some("6265955"), Some("IP07043293")));
+}

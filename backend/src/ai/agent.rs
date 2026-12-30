@@ -128,17 +128,17 @@ pub async fn run_agent(
 
     // 1. Load active patient context + recent conversation history.
     let mut active_ctx = get_patient_context(&state.db, conversation_id).await;
-    let mut active_uhid: Option<String> = active_ctx
+    let active_uhid: Option<String> = active_ctx
         .as_ref()
         .and_then(|c| c.get("uhid"))
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let history: Vec<(String, String)> = sqlx::query_as(
+    let history: Vec<(String, String, Value)> = sqlx::query_as(
         r#"
-        SELECT role, content
+        SELECT role, content, attachments
         FROM (
-            SELECT role, content, created_at
+            SELECT role, content, attachments, created_at
             FROM ai_messages
             WHERE conversation_id = $1 AND role IN ('user', 'assistant') AND content <> ''
             ORDER BY created_at DESC
@@ -152,10 +152,19 @@ pub async fn run_agent(
     .await
     .unwrap_or_default();
 
-    // 2. Load attached files for this turn (running OCR lazily for images / scanned PDFs).
+    // 2. Load attached files for this turn (re-extracting corrupted PDF junk via pdftotext and
+    //    running vision OCR lazily for images / scanned PDFs).
+    let prev_ctx_uhid = active_uhid.clone();
+    let prev_ctx_ip: Option<String> = active_ctx
+        .as_ref()
+        .and_then(|c| c.get("ip_no"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let mut attached_meta: Vec<Value> = Vec::new();
     let mut attached_prompt_parts: Vec<String> = Vec::new();
     let mut attached_ids_loaded: Vec<Uuid> = Vec::new();
+    let mut detected_notes: Vec<String> = Vec::new();
+    let mut attached_differs_from_prev = false;
     let mut total_extracted_budget = 24_000usize;
     let has_attachments = !attachment_ids.is_empty();
 
@@ -181,35 +190,89 @@ pub async fn run_agent(
             let kind = kind_opt.unwrap_or_else(|| "file".to_string());
             let mut ocr_note: Option<String> = None;
 
+            // Invalidate any stale/corrupted raw PDF syntax cached by older builds.
+            if kind == "pdf" {
+                if let Some(ref existing) = text_opt {
+                    if crate::ai::integrations::looks_like_pdf_junk(existing) {
+                        tracing::info!(attachment_id = %att_id, filename = %orig_name, "detected corrupted cached PDF text; re-extracting");
+                        text_opt = None;
+                    }
+                }
+            }
+
             if text_opt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
                 && matches!(kind.as_str(), "image" | "pdf")
             {
                 if let Ok(bytes) = state.storage.get_object(&object_key).await {
-                    let ocr_res = tokio::time::timeout(
-                        std::time::Duration::from_secs(35),
-                        crate::ai::integrations::ocr_document_via_vision(&state, &bytes, &mime_type, &orig_name),
-                    )
-                    .await;
-                    match ocr_res {
-                        Ok(Ok(extracted)) if !extracted.trim().is_empty() => {
-                            let _ = sqlx::query("UPDATE ai_attachments SET extracted_text = $2 WHERE id = $1")
-                                .bind(att_id)
-                                .bind(&extracted)
-                                .execute(&state.db)
-                                .await;
-                            text_opt = Some(extracted);
+                    // For PDFs, try fast exact UTF-8 `pdftotext` before calling vision OCR.
+                    if kind == "pdf" {
+                        if let Ok(pdf_txt) = crate::ai::integrations::extract_pdf_text(&bytes) {
+                            if !pdf_txt.trim().is_empty()
+                                && !crate::ai::integrations::looks_like_pdf_junk(&pdf_txt)
+                            {
+                                let _ = sqlx::query("UPDATE ai_attachments SET extracted_text = $2 WHERE id = $1")
+                                    .bind(att_id)
+                                    .bind(&pdf_txt)
+                                    .execute(&state.db)
+                                    .await;
+                                text_opt = Some(pdf_txt);
+                            }
                         }
-                        Ok(Ok(_)) => {
-                            ocr_note = Some("No readable text was detected in the file.".into());
-                        }
-                        Ok(Err(e)) => {
-                            ocr_note = Some(format!("Automatic OCR unavailable: {e}"));
-                        }
-                        Err(_) => {
-                            ocr_note = Some("Automatic OCR timed out; file is saved for download.".into());
+                    }
+
+                    // Fall back to vision OCR (images + scanned PDFs rendered via pdftoppm).
+                    if text_opt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                        let ocr_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(35),
+                            crate::ai::integrations::ocr_document_via_vision(&state, &bytes, &mime_type, &orig_name),
+                        )
+                        .await;
+                        match ocr_res {
+                            Ok(Ok(extracted)) if !extracted.trim().is_empty() => {
+                                let _ = sqlx::query("UPDATE ai_attachments SET extracted_text = $2 WHERE id = $1")
+                                    .bind(att_id)
+                                    .bind(&extracted)
+                                    .execute(&state.db)
+                                    .await;
+                                text_opt = Some(extracted);
+                            }
+                            Ok(Ok(_)) => {
+                                ocr_note = Some("No readable text was detected in the file.".into());
+                            }
+                            Ok(Err(e)) => {
+                                ocr_note = Some(format!("Automatic OCR unavailable: {e}"));
+                            }
+                            Err(_) => {
+                                ocr_note = Some("Automatic OCR timed out; file is saved for download.".into());
+                            }
                         }
                     }
                 }
+            }
+
+            let found_ids = crate::ai::integrations::extract_patient_identifiers_from_attachment(
+                &orig_name,
+                text_opt.as_deref(),
+            );
+            if crate::ai::integrations::attachment_differs_from_active_patient(
+                &found_ids,
+                prev_ctx_uhid.as_deref(),
+                prev_ctx_ip.as_deref(),
+            ) {
+                attached_differs_from_prev = true;
+            }
+            if !found_ids.is_empty() {
+                let mut parts = Vec::new();
+                if !found_ids.patient_names.is_empty() {
+                    parts.push(format!("patient name: {}", found_ids.patient_names.join(", ")));
+                }
+                if !found_ids.uhids.is_empty() {
+                    parts.push(format!("UHID: {}", found_ids.uhids.join(", ")));
+                }
+                if !found_ids.ip_nos.is_empty() {
+                    parts.push(format!("IP: {}", found_ids.ip_nos.join(", ")));
+                }
+                detected_notes.push(format!("`{orig_name}` -> {}", parts.join(" | ")));
             }
 
             let is_image = mime_type.starts_with("image/")
@@ -230,6 +293,19 @@ pub async fn run_agent(
             let mut block = format!(
                 "- File: `{orig_name}` | type: `{mime_type}` | kind: `{kind}` | size: {size_bytes} bytes | attachment_id: `{att_id}`"
             );
+            if !found_ids.is_empty() {
+                let mut id_tags = Vec::new();
+                if !found_ids.patient_names.is_empty() {
+                    id_tags.push(format!("Name={}", found_ids.patient_names.join("/")));
+                }
+                if !found_ids.uhids.is_empty() {
+                    id_tags.push(format!("UHID={}", found_ids.uhids.join("/")));
+                }
+                if !found_ids.ip_nos.is_empty() {
+                    id_tags.push(format!("IP={}", found_ids.ip_nos.join("/")));
+                }
+                block.push_str(&format!("\n  Detected identifiers: {}", id_tags.join(", ")));
+            }
             if let Some(txt) = text_opt.filter(|s| !s.trim().is_empty()) {
                 if total_extracted_budget > 0 {
                     let take = txt.chars().count().min(total_extracted_budget);
@@ -308,7 +384,34 @@ pub async fn run_agent(
         preferred_note,
     ));
 
-    if let Some(ref ctx) = active_ctx {
+    // If the user attached a new file in this turn, NEVER blindly reuse the previous turn's patient!
+    if has_attachments {
+        if let Some(ref ctx) = active_ctx {
+            let prev_name = ctx.get("patient_name").and_then(|v| v.as_str()).unwrap_or("Unknown");
+            let prev_uhid = ctx.get("uhid").and_then(|v| v.as_str()).unwrap_or("");
+            let prev_ip = ctx.get("ip_no").and_then(|v| v.as_str()).unwrap_or("N/A");
+            if attached_differs_from_prev {
+                system_prompt.push_str(&format!(
+                    "\n## Previous Turn Patient (OVERRIDDEN BY CURRENT TURN'S ATTACHED FILE)\n- Earlier in this chat you discussed: {prev_name} | UHID: `{prev_uhid}` | IP: `{prev_ip}`.\n- The file(s) attached in THIS turn reference a DIFFERENT patient. DO NOT use `{prev_uhid}` / `{prev_ip}` unless the user explicitly asks to compare or go back to {prev_name}.\n",
+                ));
+            } else {
+                system_prompt.push_str(&format!(
+                    "\n## Previous Turn Patient (check CURRENT turn's attached file FIRST)\n- Earlier in this chat you discussed: {prev_name} | UHID: `{prev_uhid}` | IP: `{prev_ip}`.\n- Because the user attached file(s) in THIS turn, read the attached file(s) FIRST and verify whether they belong to {prev_name} or a DIFFERENT patient before calling any patient/lab lookup tool.\n",
+                ));
+            }
+        }
+        let mut att_rules = String::from("\n## Current Turn Attached File — Priority Rules\n- The user attached file(s) in THIS turn. Any phrase like \"this patient\", \"this file\", \"this report\", \"find lab report\", or \"full details\" refers to the patient inside the CURRENT turn's attached file(s) — NOT a patient from an earlier turn.\n");
+        if !detected_notes.is_empty() {
+            att_rules.push_str("- Identifiers detected from the CURRENT turn's attached file(s):\n");
+            for note in &detected_notes {
+                att_rules.push_str(&format!("  - {note}\n"));
+            }
+            att_rules.push_str("- Always pass the UHID or IP number from the CURRENT turn's attached file explicitly to lookup tools (`find_patient`, `patient_details`, `get_lab_report`, `get_discharge_summary`). When switching from an earlier patient, briefly state the switch clearly (e.g. \"Switching to <New Patient> from your uploaded file\").\n");
+        } else {
+            att_rules.push_str("- If the attached file could NOT be read (no extracted text and OCR unavailable), DO NOT fall back to the earlier patient! Tell the user clearly that the file could not be parsed and ask them to confirm the patient's UHID or IP number.\n");
+        }
+        system_prompt.push_str(&att_rules);
+    } else if let Some(ref ctx) = active_ctx {
         system_prompt.push_str(&format!(
             "\n## Active Patient Context in This Conversation\n- Selected Patient: {} | UHID: `{}` | IP: `{}` | Dept: `{}`\n- Use this UHID automatically when the user refers to \"this patient\", \"his\", \"her\", \"latest lab\", or \"compare last two\". Do not switch patients silently.\n",
             ctx.get("patient_name").and_then(|v| v.as_str()).unwrap_or("Unknown"),
@@ -349,7 +452,7 @@ pub async fn run_agent(
         user_message.clone()
     } else {
         format!(
-            "{}\n\n[Attached Files]\n{}",
+            "{}\n\n[Attached Files — CURRENT TURN]\n{}",
             user_message,
             attached_prompt_parts.join("\n\n")
         )
@@ -361,10 +464,27 @@ pub async fn run_agent(
         tool_calls: None,
         tool_call_id: None,
     }];
-    for (role, content) in history {
+    for (role, content, hist_atts) in history {
+        let enriched = if role == "user" {
+            let names: Vec<String> = hist_atts
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("original_name").and_then(|v| v.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                content
+            } else {
+                format!("{content}\n[Earlier turn attachment(s): {}]", names.join(", "))
+            }
+        } else {
+            content
+        };
         messages.push(ChatCompletionMessage {
             role,
-            content: Some(content),
+            content: Some(enriched),
             tool_calls: None,
             tool_call_id: None,
         });
@@ -393,6 +513,12 @@ pub async fn run_agent(
     let mut phi_used = false;
     let mut final_content = String::new();
     let mut iterations = 0usize;
+
+    let mut tool_fallback_uhid: Option<String> = if has_attachments {
+        None
+    } else {
+        active_uhid.clone()
+    };
 
     for iter in 0..max_iters {
         iterations = iter + 1;
@@ -466,7 +592,7 @@ pub async fn run_agent(
         let futs = to_run.iter().map(|tc| {
             let st = state.clone();
             let usr = user.clone();
-            let uhid_ref = active_uhid.clone();
+            let uhid_ref = tool_fallback_uhid.clone();
             let tc_snap = turn_cards_snapshot.clone();
             let name = tc.function.name.clone();
             let args = tc.function.arguments.clone();
@@ -509,7 +635,7 @@ pub async fn run_agent(
             }
             if let Some((uhid, ip_no, pname, cls, dept)) = upd_ctx {
                 save_patient_context(&state.db, conversation_id, user.id, &uhid, ip_no.as_deref(), &pname, &cls, &dept).await;
-                active_uhid = Some(uhid.clone());
+                tool_fallback_uhid = Some(uhid.clone());
                 active_ctx = Some(json!({ "uhid": uhid, "ip_no": ip_no, "patient_name": pname, "classification": cls, "department": dept }));
                 emit("patient_context", active_ctx.clone().unwrap()).await;
             }

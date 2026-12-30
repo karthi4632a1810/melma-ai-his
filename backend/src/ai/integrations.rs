@@ -542,11 +542,227 @@ pub fn extract_pptx(bytes: &[u8]) -> Result<Value, String> {
     }))
 }
 
-pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
-    match extract_text_from_upload("upload.pdf", bytes) {
-        Ok((_, text)) => Ok(text),
-        Err(e) => Err(e.to_string()),
+/// Detects raw PDF dictionary/stream junk (e.g. `<</Filter /FlateDecode`, `:hhhhhhh`)
+/// so corrupted fallback text never masquerades as real extracted document content.
+pub fn looks_like_pdf_junk(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 20 {
+        return true;
     }
+    let markers = [
+        "/FlateDecode",
+        "<</Filter",
+        "<</Title",
+        "<</Type",
+        "<</Length",
+        "endobj",
+        "endstream",
+        "startxref",
+        "/FontDescriptor",
+        "/MediaBox",
+        "/XObject",
+        "/Resources",
+        "DCTDecode",
+    ];
+    let marker_hits = markers.iter().filter(|m| trimmed.contains(*m)).count();
+    if marker_hits >= 1 {
+        return true;
+    }
+    // Catch long runs of the same character (typical raw binary/font glyph artifacts).
+    let mut prev = '\0';
+    let mut run = 0usize;
+    let mut alpha_spaces = 0usize;
+    let mut total = 0usize;
+    for ch in trimmed.chars().take(4000) {
+        total += 1;
+        if ch.is_ascii_alphabetic() || ch.is_whitespace() || ch.is_ascii_digit() || matches!(ch, '.' | ',' | ':' | '-' | '/' | '(' | ')') {
+            alpha_spaces += 1;
+        }
+        if ch == prev && !ch.is_whitespace() && !matches!(ch, '-' | '_' | '=' | '.') {
+            run += 1;
+            if run >= 14 {
+                return true;
+            }
+        } else {
+            prev = ch;
+            run = 1;
+        }
+    }
+    if total > 0 && (alpha_spaces * 100 / total) < 60 {
+        return true;
+    }
+    false
+}
+
+/// Extracts real UTF-8 text from digital PDFs using `pdftotext` (poppler-utils) when available,
+/// falling back to a junk-guarded ASCII check only if `pdftotext` is not installed.
+pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
+    if let Ok(mut child) = std::process::Command::new("pdftotext")
+        .args(["-enc", "UTF-8", "-layout", "-", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        if let Ok(output) = child.wait_with_output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if text.chars().count() >= 40 && !looks_like_pdf_junk(&text) {
+                    return Ok(text);
+                }
+                return Err("PDF has no extractable text layer (likely scanned/image-only).".into());
+            }
+        }
+    }
+
+    match extract_text_from_upload("upload.pdf", bytes) {
+        Ok((_, text)) if !looks_like_pdf_junk(&text) => Ok(text),
+        _ => Err("PDF text extraction requires poppler-utils (pdftotext) or vision OCR.".into()),
+    }
+}
+
+/// Renders the first few pages of a PDF to PNG bytes using `pdftoppm` for reliable vision OCR
+/// across all multimodal LLM providers (not just providers that accept OpenAI `type: "file"`).
+fn render_pdf_pages_as_png(bytes: &[u8], max_pages: usize) -> Vec<Vec<u8>> {
+    let tmp_dir = std::env::temp_dir().join(format!("aph_pdf_{}", Uuid::new_v4().simple()));
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return Vec::new();
+    }
+    let pdf_path = tmp_dir.join("input.pdf");
+    let prefix = tmp_dir.join("page");
+    let mut pages = Vec::new();
+    if std::fs::write(&pdf_path, bytes).is_ok() {
+        let status = std::process::Command::new("pdftoppm")
+            .args([
+                "-png",
+                "-r",
+                "140",
+                "-f",
+                "1",
+                "-l",
+                &max_pages.max(1).to_string(),
+                pdf_path.to_str().unwrap_or(""),
+                prefix.to_str().unwrap_or(""),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.map(|s| s.success()).unwrap_or(false) {
+            if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                let mut paths: Vec<_> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+                    .collect();
+                paths.sort();
+                for p in paths.into_iter().take(max_pages) {
+                    if let Ok(b) = std::fs::read(&p) {
+                        if !b.is_empty() {
+                            pages.push(b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    pages
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ExtractedAttachmentIds {
+    pub ip_nos: Vec<String>,
+    pub uhids: Vec<String>,
+    pub patient_names: Vec<String>,
+}
+
+impl ExtractedAttachmentIds {
+    pub fn is_empty(&self) -> bool {
+        self.ip_nos.is_empty() && self.uhids.is_empty() && self.patient_names.is_empty()
+    }
+}
+
+/// Extracts explicit hospital patient identifiers (IP number, UHID, patient name) from an
+/// attached file's filename and extracted text so the agent never mistakes a newly uploaded
+/// patient's file for the previous conversation's patient context.
+pub fn extract_patient_identifiers_from_attachment(
+    filename: &str,
+    text: Option<&str>,
+) -> ExtractedAttachmentIds {
+    let mut ids = ExtractedAttachmentIds::default();
+    let combined = format!("{filename}\n{}", text.unwrap_or(""));
+
+    if let Ok(re_ip) = regex::Regex::new(r"(?i)\b(IP\d{5,12})\b") {
+        for cap in re_ip.captures_iter(&combined) {
+            let v = cap[1].to_ascii_uppercase();
+            if !ids.ip_nos.contains(&v) && ids.ip_nos.len() < 5 {
+                ids.ip_nos.push(v);
+            }
+        }
+    }
+
+    if let Some(txt) = text {
+        // Matches both inline (`UHID: 6265955`) and stacked header layouts (`UHID\n6265955`).
+        if let Ok(re_uhid) = regex::Regex::new(
+            r"(?i)\b(?:UHID|U\.H\.I\.D\.?|MRN|REG(?:\.?|\s+)NO\.?)[\s:#\-]{0,20}(\d{5,10})\b",
+        ) {
+            for cap in re_uhid.captures_iter(txt) {
+                let v = cap[1].to_string();
+                if !ids.uhids.contains(&v) && ids.uhids.len() < 5 {
+                    ids.uhids.push(v);
+                }
+            }
+        }
+        // Matches patient name headers (`Mr.GNANASEKARAN.P`, `Mrs.ARUNA W/O ...`).
+        if let Ok(re_name) = regex::Regex::new(
+            r"(?i)\b((?:MR|MRS|MS|MASTER|BABY)\.?\s*[A-Z][A-Z .]{2,45})",
+        ) {
+            for cap in re_name.captures_iter(txt) {
+                let raw = cap[1].trim();
+                // Trim trailing relation/age markers if captured.
+                let cleaned = [" W/O", " S/O", " D/O", " C/O", " H/O"]
+                    .iter()
+                    .fold(raw, |acc, sep| {
+                        acc.to_ascii_uppercase()
+                            .find(sep)
+                            .map(|i| acc[..i].trim())
+                            .unwrap_or(acc)
+                    })
+                    .trim_end_matches(['.', ' '])
+                    .to_string();
+                if cleaned.len() >= 5 && !ids.patient_names.iter().any(|x| x.eq_ignore_ascii_case(&cleaned)) && ids.patient_names.len() < 4 {
+                    ids.patient_names.push(cleaned);
+                }
+            }
+        }
+    }
+
+    ids
+}
+
+/// Returns true if an attached file explicitly references a different IP number or UHID
+/// than the conversation's previously locked patient context.
+pub fn attachment_differs_from_active_patient(
+    ids: &ExtractedAttachmentIds,
+    active_uhid: Option<&str>,
+    active_ip: Option<&str>,
+) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_uppercase();
+    if let Some(cur_ip) = active_ip.filter(|s| !s.trim().is_empty()) {
+        if !ids.ip_nos.is_empty() && !ids.ip_nos.iter().any(|ip| norm(ip) == norm(cur_ip)) {
+            return true;
+        }
+    }
+    if let Some(cur_uhid) = active_uhid.filter(|s| !s.trim().is_empty()) {
+        if !ids.uhids.is_empty() && !ids.uhids.iter().any(|u| norm(u) == norm(cur_uhid)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
@@ -832,6 +1048,14 @@ pub async fn ocr_document_via_vision(
     if providers.is_empty() {
         return Err("No vision-capable AI provider is configured for OCR.".into());
     }
+    let is_pdf = mime.contains("pdf") || filename.to_ascii_lowercase().ends_with(".pdf");
+    // For PDFs, render pages to PNGs via `pdftoppm` when available so every multimodal LLM
+    // accepts them reliably via `image_url`.
+    let rendered_pages: Vec<Vec<u8>> = if is_pdf {
+        render_pdf_pages_as_png(bytes, 3)
+    } else {
+        Vec::new()
+    };
     let data_url = format!("data:{mime};base64,{}", b64_encode(bytes));
     let prompt = "Extract ALL readable text from this document exactly as printed. Preserve line breaks, tables (as plain rows), numbers, dates and units. Return only the extracted text without commentary.";
     let client = reqwest::Client::builder()
@@ -840,8 +1064,16 @@ pub async fn ocr_document_via_vision(
         .map_err(|e| format!("HTTP client error: {e}"))?;
     let mut last_err = String::from("Vision provider call failed.");
     for (base_url, api_key, model) in providers {
-        let is_pdf = mime.contains("pdf");
-        let content = if is_pdf {
+        let content = if !rendered_pages.is_empty() {
+            let mut parts = vec![json!({ "type": "text", "text": prompt })];
+            for page_png in &rendered_pages {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/png;base64,{}", b64_encode(page_png)) }
+                }));
+            }
+            Value::Array(parts)
+        } else if is_pdf {
             json!([
                 { "type": "text", "text": prompt },
                 { "type": "file", "file": { "filename": filename, "file_data": data_url } }

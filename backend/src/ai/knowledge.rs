@@ -121,7 +121,8 @@ pub fn extract_text_from_upload(filename: &str, bytes: &[u8]) -> AppResult<(&'st
             Ok(("docx", trimmed))
         }
         "pdf" => {
-            // Lightweight printable-text extraction for text-based PDFs.
+            // Lightweight printable-text extraction for uncompressed text PDFs only.
+            // Reject raw PDF syntax/stream garbage (e.g. FlateDecode dictionaries) so OCR/pdftotext runs instead.
             let raw = String::from_utf8_lossy(bytes);
             let mut lines = Vec::new();
             let mut cur = String::new();
@@ -129,14 +130,20 @@ pub fn extract_text_from_upload(filename: &str, bytes: &[u8]) -> AppResult<(&'st
                 if ch.is_ascii_graphic() || ch == ' ' {
                     cur.push(ch);
                 } else {
-                    if cur.len() >= 18 && !cur.starts_with('/') && !cur.contains("endobj") && !cur.contains("stream") {
+                    if cur.len() >= 18
+                        && !cur.starts_with('/')
+                        && !cur.starts_with("<<")
+                        && !cur.contains("FlateDecode")
+                        && !cur.contains("endobj")
+                        && !cur.contains("stream")
+                    {
                         lines.push(cur.trim().to_string());
                     }
                     cur.clear();
                 }
             }
             let extracted = lines.join("\n");
-            if extracted.len() < 40 {
+            if extracted.len() < 40 || crate::ai::integrations::looks_like_pdf_junk(&extracted) {
                 return Err(AppError::Validation(
                     "PDF appears scanned or compressed without plain text streams. Convert to Markdown/TXT or upload extracted text.".into(),
                 ));
