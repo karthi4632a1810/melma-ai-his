@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { MessageSquare, Paperclip, Plus, Send, Users, X } from "lucide-react";
+import { Loader2, MessageSquare, Paperclip, Plus, Send, Upload, Users, X } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { useAppStore } from "../store/appStore";
 import { ChatSocketClient } from "../lib/ws";
 import { formatTimeShort } from "../lib/utils";
+import { MessageAttachmentList, isPreviewableImage } from "../components/AttachmentChip";
 import { Badge, Button, Input } from "../components/ui/primitives";
 
 export function StaffChatPage() {
@@ -15,6 +16,10 @@ export function StaffChatPage() {
   const [newTitle, setNewTitle] = useState("");
   const [showNew, setShowNew] = useState(false);
   const [typingUser, setTypingUser] = useState<string | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragDepthRef = useRef(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const socketRef = useRef<ChatSocketClient | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -83,23 +88,41 @@ export function StaffChatPage() {
     setSelectedId(res.id);
   };
 
-  const uploadFile = async (file: File) => {
-    if (!selectedId) return;
-    const fd = new FormData();
-    fd.append("file", file);
-    const meta = await apiFetch<any>(`/api/v1/conversations/${selectedId}/attachments`, {
-      method: "POST",
-      body: fd,
-    });
-    await apiFetch(`/api/v1/conversations/${selectedId}/messages`, {
-      method: "POST",
-      body: JSON.stringify({
-        content: `Shared file: ${meta.original_name}`,
-        message_type: "file",
-        metadata: { attachment_id: meta.id, original_name: meta.original_name, download_url: meta.download_url },
-      }),
-    });
-    queryClient.invalidateQueries({ queryKey: ["staff-msgs", selectedId] });
+  const uploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (!selectedId || !files.length) return;
+    setUploadError(null);
+    setIsUploading(true);
+    try {
+      for (const file of files) {
+        const fd = new FormData();
+        fd.append("file", file);
+        const meta = await apiFetch<any>(`/api/v1/conversations/${selectedId}/attachments`, {
+          method: "POST",
+          body: fd,
+        });
+        await apiFetch(`/api/v1/conversations/${selectedId}/messages`, {
+          method: "POST",
+          body: JSON.stringify({
+            content: `Shared file: ${meta.original_name}`,
+            message_type: "file",
+            metadata: {
+              attachment_id: meta.id,
+              original_name: meta.original_name,
+              mime_type: meta.mime_type,
+              size_bytes: meta.size_bytes,
+              is_image: meta.is_image,
+              download_url: `/api/v1/attachments/${meta.id}/download`,
+            },
+          }),
+        });
+      }
+      queryClient.invalidateQueries({ queryKey: ["staff-msgs", selectedId] });
+    } catch (err: any) {
+      setUploadError(err?.message || "Failed to upload file.");
+    } finally {
+      setIsUploading(false);
+    }
   };
 
   const conversations = convsQuery.data || [];
@@ -235,7 +258,42 @@ export function StaffChatPage() {
           </div>
         </header>
 
-        <div className="glass-panel mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px]">
+        <div
+          className="glass-panel relative mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px]"
+          onDragEnter={(e) => {
+            if (!selectedId || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDragging(true);
+          }}
+          onDragOver={(e) => {
+            if (!selectedId || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+          }}
+          onDragLeave={(e) => {
+            if (!selectedId || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragDepthRef.current = 0;
+            setIsDragging(false);
+            if (selectedId && e.dataTransfer?.files?.length) {
+              void uploadFiles(e.dataTransfer.files);
+            }
+          }}
+        >
+          {isDragging && (
+            <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-[24px] border-2 border-dashed border-accent bg-surface/85 backdrop-blur-md">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
+                <Upload className="h-6 w-6" />
+              </span>
+              <p className="text-sm font-semibold text-ink">Drop files to share in this channel</p>
+              <p className="text-xs text-muted">Images, PDF, DOCX, Excel, CSV, PPTX, or any file (max 15 MB)</p>
+            </div>
+          )}
           <div className="chat-surface scroll-area flex-1 overflow-y-auto px-3 py-5 sm:px-6 sm:py-7">
             <div className="mx-auto max-w-3xl space-y-5">
               {!selectedId ? (
@@ -277,19 +335,24 @@ export function StaffChatPage() {
                         </div>
                       )}
                       {m.message_type === "file" && m.metadata?.attachment_id && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const r = await apiFetch<{ download_url: string }>(
-                              `/api/v1/attachments/${m.metadata.attachment_id}/url`
-                            );
-                            window.open(r.download_url, "_blank", "noopener,noreferrer");
-                          }}
-                          className="glass-chip mt-1.5 inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-semibold text-accent transition-colors hover:text-accent-hover"
-                        >
-                          <Paperclip className="h-3 w-3" />
-                          Download {m.metadata.original_name}
-                        </button>
+                        <div className="mt-1.5">
+                          <MessageAttachmentList
+                            align={mine ? "end" : "start"}
+                            items={[
+                              {
+                                id: m.metadata.attachment_id,
+                                original_name: m.metadata.original_name || "file",
+                                mime_type: m.metadata.mime_type || "",
+                                size_bytes: Number(m.metadata.size_bytes || 0),
+                                is_image:
+                                  typeof m.metadata.is_image === "boolean"
+                                    ? m.metadata.is_image
+                                    : isPreviewableImage(m.metadata.mime_type, m.metadata.original_name),
+                                download_url: `/api/v1/attachments/${m.metadata.attachment_id}/download`,
+                              },
+                            ]}
+                          />
+                        </div>
                       )}
                     </div>
                   );
@@ -310,26 +373,34 @@ export function StaffChatPage() {
           </div>
 
           <form onSubmit={sendMessage} className="shrink-0 px-3 pb-3 pt-1 sm:px-5 sm:pb-5 sm:pt-2">
+            {uploadError && (
+              <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2 rounded-[14px] border border-red-400/35 bg-red-500/10 px-3 py-1.5 text-xs text-red-600 dark:text-red-300">
+                <span>{uploadError}</span>
+                <button type="button" onClick={() => setUploadError(null)} aria-label="Dismiss error">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
             <div className="composer-glass mx-auto flex max-w-3xl items-center gap-1.5 rounded-[24px] p-2 sm:p-2.5">
               <input
                 ref={fileRef}
                 type="file"
+                multiple
                 hidden
                 onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) uploadFile(f);
+                  if (e.target.files?.length) void uploadFiles(e.target.files);
                   e.target.value = "";
                 }}
               />
               <button
                 type="button"
                 onClick={() => fileRef.current?.click()}
-                aria-label="Attach file"
-                title="Attach file"
-                disabled={!selectedId}
-                className="glass-chip icon-button flex h-10 w-10 shrink-0 items-center justify-center rounded-[15px] text-muted hover:text-ink disabled:opacity-40"
+                aria-label="Attach files"
+                title="Attach images, PDF, DOCX, Excel, or any file (max 15 MB)"
+                disabled={!selectedId || isUploading}
+                className="glass-chip icon-button flex h-10 w-10 shrink-0 items-center justify-center rounded-[15px] text-muted hover:text-accent disabled:opacity-40"
               >
-                <Paperclip className="h-4 w-4" />
+                {isUploading ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Paperclip className="h-4 w-4" />}
               </button>
               <Input
                 value={draft}
@@ -337,7 +408,14 @@ export function StaffChatPage() {
                   setDraft(e.target.value);
                   if (selectedId) socketRef.current?.sendTyping(selectedId);
                 }}
-                placeholder={selectedId ? "Message your care team..." : "Choose a channel first"}
+                onPaste={(e) => {
+                  const files = Array.from(e.clipboardData?.files || []);
+                  if (selectedId && files.length > 0) {
+                    e.preventDefault();
+                    void uploadFiles(files);
+                  }
+                }}
+                placeholder={selectedId ? "Message your care team or drop any file..." : "Choose a channel first"}
                 className="h-10 flex-1 border-transparent bg-transparent px-2 shadow-none focus:border-transparent focus:bg-transparent focus:ring-0"
               />
               <button

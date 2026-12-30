@@ -18,7 +18,7 @@ use crate::{
     auth::{decode_jwt, extract_cookie_value, AuthUser, Role, SESSION_COOKIE_NAME},
     error::{ApiEnvelope, AppError, AppResult},
     realtime::RealtimeEvent,
-    storage::validate_upload_bytes,
+    storage::{is_safe_inline_mime, safe_download_headers, validate_chat_attachment},
     AppState,
 };
 
@@ -54,6 +54,11 @@ pub struct PaginationQuery {
     pub offset: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub download: Option<String>,
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/staff-directory", get(staff_directory))
@@ -62,6 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/conversations/:id/receipts", post(mark_receipt))
         .route("/api/v1/conversations/:id/attachments", post(upload_attachment))
         .route("/api/v1/attachments/:id/url", get(get_attachment_url))
+        .route("/api/v1/attachments/:id/download", get(download_attachment))
         .route("/ws", get(ws_handler))
 }
 
@@ -378,15 +384,16 @@ async fn upload_attachment(
             .await
             .map_err(|_| AppError::BadRequest("Could not read uploaded bytes.".into()))?;
 
-        let safe_name = validate_upload_bytes(&filename, &mime, &bytes, state.config.max_upload_bytes)?;
+        let (safe_name, final_mime) =
+            validate_chat_attachment(&filename, &mime, &bytes, state.config.max_upload_bytes)?;
         let object_key = format!("conversations/{conv_id}/{}-{safe_name}", Uuid::new_v4());
-        let sha = state.storage.put_object(&object_key, &bytes, &mime).await?;
+        let sha = state.storage.put_object(&object_key, &bytes, &final_mime).await?;
 
         let (att_id,): (Uuid,) = sqlx::query_as(
             r#"
             INSERT INTO message_attachments
               (conversation_id, uploaded_by, object_key, original_name, mime_type, size_bytes, sha256_hex, scan_status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'validated')
             RETURNING id
             "#,
         )
@@ -394,21 +401,22 @@ async fn upload_attachment(
         .bind(user.id)
         .bind(&object_key)
         .bind(&safe_name)
-        .bind(&mime)
+        .bind(&final_mime)
         .bind(bytes.len() as i64)
         .bind(&sha)
         .fetch_one(&state.db)
         .await?;
 
-        let presigned_url = state.storage.presign_get_url(&object_key, 900)?;
+        let download_url = format!("/api/v1/attachments/{att_id}/download");
 
         return Ok(ApiEnvelope::ok(json!({
             "id": att_id,
             "original_name": safe_name,
-            "mime_type": mime,
+            "mime_type": final_mime,
             "size_bytes": bytes.len(),
             "sha256": sha,
-            "download_url": presigned_url
+            "is_image": final_mime.starts_with("image/") && is_safe_inline_mime(&final_mime),
+            "download_url": download_url
         })));
     }
 
@@ -421,18 +429,55 @@ async fn get_attachment_url(
     Path(att_id): Path<Uuid>,
 ) -> AppResult<Json<ApiEnvelope<Value>>> {
     let row: Option<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT conversation_id, object_key, original_name FROM message_attachments WHERE id = $1",
+        "SELECT conversation_id, original_name, mime_type FROM message_attachments WHERE id = $1",
     )
     .bind(att_id)
     .fetch_optional(&state.db)
     .await?;
 
-    let Some((conv_id, object_key, orig_name)) = row else {
+    let Some((conv_id, orig_name, mime_type)) = row else {
         return Err(AppError::NotFound("Attachment not found.".into()));
     };
     ensure_member(&state.db, conv_id, user.id).await?;
-    let url = state.storage.presign_get_url(&object_key, 900)?;
-    Ok(ApiEnvelope::ok(json!({ "id": att_id, "original_name": orig_name, "download_url": url })))
+    Ok(ApiEnvelope::ok(json!({
+        "id": att_id,
+        "original_name": orig_name,
+        "mime_type": mime_type,
+        "download_url": format!("/api/v1/attachments/{att_id}/download")
+    })))
+}
+
+async fn download_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(att_id): Path<Uuid>,
+    Query(q): Query<DownloadQuery>,
+) -> AppResult<axum::response::Response> {
+    let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT conversation_id, object_key, original_name, mime_type FROM message_attachments WHERE id = $1",
+    )
+    .bind(att_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((conv_id, object_key, orig_name, mime_type)) = row else {
+        return Err(AppError::NotFound("Attachment not found.".into()));
+    };
+    ensure_member(&state.db, conv_id, user.id).await?;
+    let bytes = state.storage.get_object(&object_key).await?;
+    let force_download = matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
+    let mut headers = axum::http::HeaderMap::new();
+    for (k, v) in safe_download_headers(&orig_name, &mime_type) {
+        let final_v = if force_download && k == header::CONTENT_DISPOSITION {
+            v.replacen("inline;", "attachment;", 1)
+        } else {
+            v
+        };
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&final_v) {
+            headers.insert(k, hv);
+        }
+    }
+    Ok((headers, bytes).into_response())
 }
 
 async fn ws_handler(

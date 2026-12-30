@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 
 use axum::{
-    extract::{Path, Query, State},
-    http::HeaderMap,
+    extract::{Multipart, Path, Query, State},
+    http::{header, HeaderMap},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -16,10 +16,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    ai::agent::{run_agent, AgentStreamEvent},
+    ai::{
+        agent::{run_agent, AgentStreamEvent},
+        integrations::extract_attachment_content,
+    },
     auth::AuthUser,
     db::{extract_client_meta, write_audit_log_ctx},
     error::{ApiEnvelope, AppError, AppResult},
+    storage::{is_safe_inline_mime, safe_download_headers, validate_chat_attachment},
     AppState,
 };
 
@@ -31,6 +35,12 @@ pub struct AiChatRequest {
     pub stream: Option<bool>,
     pub edit_last_turn: Option<bool>,
     pub edit_last_message_id: Option<Uuid>,
+    pub attachment_ids: Option<Vec<Uuid>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AttachmentDownloadQuery {
+    pub download: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,10 +59,158 @@ pub struct FeedbackRequest {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/ai/providers", get(list_providers))
+        .route("/api/v1/ai/attachments", post(upload_ai_attachment))
+        .route("/api/v1/ai/attachments/:id", delete(delete_ai_attachment))
+        .route("/api/v1/ai/attachments/:id/download", get(download_ai_attachment))
         .route("/api/v1/chat/completions", post(chat_completions))
         .route("/api/v1/chat/history", get(chat_history))
         .route("/api/v1/chat/history/:id", delete(delete_history))
         .route("/api/v1/ai/feedback", post(submit_feedback))
+}
+
+async fn upload_ai_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    mut multipart: Multipart,
+) -> AppResult<Json<ApiEnvelope<Value>>> {
+    state.storage.ensure_bucket().await;
+
+    let mut conv_id_opt: Option<Uuid> = None;
+    let mut uploaded: Option<(String, String, Vec<u8>)> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| AppError::BadRequest("Invalid multipart upload.".into()))?
+    {
+        match field.name() {
+            Some("conversation_id") => {
+                if let Ok(txt) = field.text().await {
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        conv_id_opt = Some(
+                            Uuid::parse_str(trimmed)
+                                .map_err(|_| AppError::Validation("Invalid conversation_id.".into()))?,
+                        );
+                    }
+                }
+            }
+            Some("file") => {
+                let filename = field.file_name().unwrap_or("attachment.bin").to_string();
+                let mime = field
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| AppError::BadRequest("Could not read uploaded bytes.".into()))?;
+                uploaded = Some((filename, mime, bytes.to_vec()));
+            }
+            _ => continue,
+        }
+    }
+
+    let Some((raw_name, raw_mime, bytes)) = uploaded else {
+        return Err(AppError::Validation("No file field provided.".into()));
+    };
+
+    let (safe_name, final_mime) =
+        validate_chat_attachment(&raw_name, &raw_mime, &bytes, state.config.max_upload_bytes)?;
+    let conv_id = resolve_or_create_ai_conv(&state, &user, conv_id_opt, &format!("File: {safe_name}")).await?;
+
+    let (extracted_kind, extracted_text) = extract_attachment_content(&safe_name, &final_mime, &bytes);
+    let object_key = format!("ai/{conv_id}/{}-{safe_name}", Uuid::new_v4());
+    let sha = state.storage.put_object(&object_key, &bytes, &final_mime).await?;
+
+    let (att_id,): (Uuid,) = sqlx::query_as(
+        r#"
+        INSERT INTO ai_attachments
+          (conversation_id, user_id, object_key, original_name, mime_type, size_bytes, sha256_hex, extracted_kind, extracted_text)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING id
+        "#,
+    )
+    .bind(conv_id)
+    .bind(user.id)
+    .bind(&object_key)
+    .bind(&safe_name)
+    .bind(&final_mime)
+    .bind(bytes.len() as i64)
+    .bind(&sha)
+    .bind(&extracted_kind)
+    .bind(extracted_text.as_deref())
+    .fetch_one(&state.db)
+    .await?;
+
+    let is_image = final_mime.starts_with("image/") && is_safe_inline_mime(&final_mime);
+    let char_count = extracted_text.as_ref().map(|s| s.chars().count()).unwrap_or(0);
+
+    Ok(ApiEnvelope::ok(json!({
+        "id": att_id,
+        "conversation_id": conv_id,
+        "original_name": safe_name,
+        "mime_type": final_mime,
+        "size_bytes": bytes.len(),
+        "sha256": sha,
+        "is_image": is_image,
+        "extracted_kind": extracted_kind,
+        "char_count": char_count,
+        "download_url": format!("/api/v1/ai/attachments/{att_id}/download")
+    })))
+}
+
+async fn download_ai_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(att_id): Path<Uuid>,
+    Query(q): Query<AttachmentDownloadQuery>,
+) -> AppResult<Response> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT object_key, original_name, mime_type FROM ai_attachments WHERE id = $1 AND user_id = $2",
+    )
+    .bind(att_id)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((object_key, orig_name, mime_type)) = row else {
+        return Err(AppError::NotFound("Attachment not found.".into()));
+    };
+    let bytes = state.storage.get_object(&object_key).await?;
+    let force_download = matches!(q.download.as_deref(), Some("1" | "true" | "yes"));
+    let mut headers = HeaderMap::new();
+    for (k, v) in safe_download_headers(&orig_name, &mime_type) {
+        let final_v = if force_download && k == header::CONTENT_DISPOSITION {
+            v.replacen("inline;", "attachment;", 1)
+        } else {
+            v
+        };
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&final_v) {
+            headers.insert(k, hv);
+        }
+    }
+    Ok((headers, bytes).into_response())
+}
+
+async fn delete_ai_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(att_id): Path<Uuid>,
+) -> AppResult<Json<ApiEnvelope<Value>>> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "DELETE FROM ai_attachments WHERE id = $1 AND user_id = $2 RETURNING object_key",
+    )
+    .bind(att_id)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((object_key,)) = row else {
+        return Err(AppError::NotFound("Attachment not found.".into()));
+    };
+    state.storage.delete_object(&object_key).await;
+    Ok(ApiEnvelope::ok(json!({ "deleted": true, "id": att_id })))
 }
 
 async fn list_providers(
@@ -227,7 +385,13 @@ async fn chat_completions(
     Json(req): Json<AiChatRequest>,
 ) -> AppResult<Response> {
     let (ip, ua) = extract_client_meta(&headers);
-    let message = req.message.trim().to_string();
+    let attachment_ids = req.attachment_ids.unwrap_or_default();
+    let raw_message = req.message.trim().to_string();
+    let message = if raw_message.is_empty() && !attachment_ids.is_empty() {
+        "Please review and summarize the attached file(s).".to_string()
+    } else {
+        raw_message
+    };
     if message.is_empty() || message.len() > 16000 {
         return Err(AppError::Validation("Message must be between 1 and 16000 characters.".into()));
     }
@@ -260,7 +424,7 @@ async fn chat_completions(
     let wants_stream = req.stream.unwrap_or(false);
 
     if !wants_stream {
-        let res = run_agent(state.clone(), user.clone(), conv_id, message, req.provider, None).await?;
+        let res = run_agent(state.clone(), user.clone(), conv_id, message, attachment_ids, req.provider, None).await?;
         write_audit_log_ctx(
             &state.db, Some(user.id), Some(user.role.as_str()), "ai.chat", "ai_conversation",
             Some(&conv_id.to_string()), None, false, "success",
@@ -271,6 +435,7 @@ async fn chat_completions(
         return Ok(ApiEnvelope::ok(json!({
             "conversation_id": res.conversation_id,
             "user_message_id": res.user_message_id,
+            "user_attachments": res.user_attachments,
             "message_id": res.assistant_message_id,
             "content": res.content,
             "reasoning": res.reasoning,
@@ -322,6 +487,7 @@ async fn chat_completions(
             user_clone,
             conv_id,
             message,
+            attachment_ids,
             provider_clone,
             Some(tx.clone()),
         );
@@ -351,6 +517,7 @@ async fn chat_completions(
                         data: json!({
                             "conversation_id": res.conversation_id,
                             "user_message_id": res.user_message_id,
+                            "user_attachments": res.user_attachments,
                             "message_id": res.assistant_message_id,
                             "content": res.content,
                             "reasoning": res.reasoning,
@@ -411,10 +578,10 @@ async fn chat_history(
             return Err(AppError::NotFound("AI conversation not found.".into()));
         };
 
-        let msgs: Vec<(Uuid, String, String, Option<String>, Value, Option<String>, Option<String>, Option<i32>, chrono::DateTime<chrono::Utc>)> =
+        let msgs: Vec<(Uuid, String, String, Option<String>, Value, Value, Option<String>, Option<String>, Option<i32>, chrono::DateTime<chrono::Utc>)> =
             sqlx::query_as(
                 r#"
-                SELECT id, role, content, reasoning, structured_cards, provider_id, model_name, latency_ms, created_at
+                SELECT id, role, content, reasoning, structured_cards, attachments, provider_id, model_name, latency_ms, created_at
                 FROM ai_messages
                 WHERE conversation_id = $1 AND role IN ('user', 'assistant')
                 ORDER BY created_at ASC
@@ -442,8 +609,8 @@ async fn chat_history(
             "title": title,
             "messages": msgs.into_iter().map(|m| json!({
                 "id": m.0, "role": m.1, "content": m.2, "reasoning": m.3,
-                "structured_cards": m.4, "provider_id": m.5, "model": m.6,
-                "latency_ms": m.7, "created_at": m.8
+                "structured_cards": m.4, "attachments": m.5, "provider_id": m.6, "model": m.7,
+                "latency_ms": m.8, "created_at": m.9
             })).collect::<Vec<_>>(),
             "tool_calls": tools.into_iter().map(|t| json!({
                 "tool_call_id": t.0, "tool_name": t.1, "status": t.2,

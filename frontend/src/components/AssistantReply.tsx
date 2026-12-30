@@ -13,6 +13,7 @@ import { MelmaMark } from "./MelmaMark";
 import { MarkdownView, estimateRevealMs } from "./MarkdownView";
 import { ToolTrace, type ToolTraceItem } from "./ToolTrace";
 import { StructuredHospitalCard } from "./PatientCards";
+import { type ChatAttachmentItem } from "./AttachmentChip";
 import { Badge } from "./ui/primitives";
 import { cn } from "../lib/utils";
 
@@ -28,6 +29,7 @@ export interface AiMessageItem {
   switched_from?: string[];
   tool_trace?: ToolTraceItem[];
   structured_cards?: any[];
+  attachments?: ChatAttachmentItem[];
   status_label?: string;
   error?: string;
   animateReply?: boolean;

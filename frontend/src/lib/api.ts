@@ -94,6 +94,7 @@ export async function streamAiChat(
     stream: true;
     edit_last_turn?: boolean;
     edit_last_message_id?: string;
+    attachment_ids?: string[];
   },
   cb: StreamCallbacks,
   signal?: AbortSignal

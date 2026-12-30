@@ -508,7 +508,12 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
        || (low.contains("leave") && contains_any(&low, &["hr", "emp", "staff", "doctor", "nurse", "cl ", "sl ", "balance", "approved", "applied"]));
     let is_export = contains_any(&low, &["export", "download", "pdf", "excel", "xlsx", "word", "docx", "docs", "doc ", "csv", "json", "xml", "txt", "plain text", "text file", "custom", "format", "rename column", "only column", "two digit", "2 digit", "yy"]);
     let is_infra = contains_any(&low, &["memory", "remember", "schema", "database", "postgres", "table", "system", "health", "cpu", "redis", "disk", "plan"]);
-    let is_docs_ext = contains_any(&low, &["xlsx", "excel file", "spreadsheet", "pptx", "powerpoint", "slide", "ocr", "scanned", "image text", "transcribe", "audio", "voice", "speech", "read pdf", "wav", "mp3"]);
+    let is_docs_ext = contains_any(&low, &[
+        "xlsx", "xls", "excel", "spreadsheet", "csv", "tsv", "pptx", "powerpoint", "slide",
+        "docx", "doc ", "word doc", "odt", "rtf", "ocr", "scanned", "image text", "image",
+        "photo", "picture", "screenshot", "transcribe", "audio", "voice", "speech", "read pdf",
+        "attached", "attachment", "uploaded", "file", "wav", "mp3", "mp4", "video",
+    ]);
     let is_web = contains_any(&low, &["web search", "search the web", "internet", "online", "webpage", "website", "url", "http://", "https://", "web fetch"]);
     let is_lab = contains_any(&low, &["lab", "creatinine", "glucose", "hb", "haemoglobin", "hemoglobin", "test", "culture", "cbc", "report", "order", "specimen", "mg/dl"]);
     let is_discharge = contains_any(&low, &["discharge", "summary", "discharged"]);
@@ -607,6 +612,10 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
         // Hospital-wide rank first, then the supporting census / KPI tools.
         chosen.insert(0, "get_top_patients");
         chosen.extend(["get_hospital_kpis", "get_ip_census", "get_active_inpatients", "get_op_statistics", "get_department_performance"]);
+    }
+    if is_patient && !is_hospital_analytics {
+        // A single patient history needs per-patient tools, not the hospital-wide rank.
+        chosen.push("get_top_patients");
     }
     if is_analytics {
         chosen.extend(["data_statistics", "data_forecast", "data_anomaly_detection", "chart_generate", "generate_csv"]);

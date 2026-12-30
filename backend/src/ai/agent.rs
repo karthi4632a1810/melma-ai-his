@@ -43,6 +43,7 @@ pub struct AgentRunResult {
     pub tool_iterations: i32,
     pub latency_ms: i32,
     pub switched_from: Vec<String>,
+    pub user_attachments: Vec<Value>,
 }
 
 fn call_fingerprint(name: &str, args: &str) -> String {
@@ -108,6 +109,7 @@ pub async fn run_agent(
     user: AuthUser,
     conversation_id: Uuid,
     user_message: String,
+    attachment_ids: Vec<Uuid>,
     preferred_provider: Option<String>,
     tx: Option<mpsc::Sender<AgentStreamEvent>>,
 ) -> AppResult<AgentRunResult> {
@@ -150,14 +152,133 @@ pub async fn run_agent(
     .await
     .unwrap_or_default();
 
-    // 2. Persist current user message.
+    // 2. Load attached files for this turn (running OCR lazily for images / scanned PDFs).
+    let mut attached_meta: Vec<Value> = Vec::new();
+    let mut attached_prompt_parts: Vec<String> = Vec::new();
+    let mut attached_ids_loaded: Vec<Uuid> = Vec::new();
+    let mut total_extracted_budget = 24_000usize;
+    let has_attachments = !attachment_ids.is_empty();
+
+    if has_attachments {
+        emit("status", json!({ "label": "Reading attached files", "step": "attachments" })).await;
+        let rows: Vec<(Uuid, String, String, String, i64, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                r#"
+                SELECT id, object_key, original_name, mime_type, size_bytes, extracted_kind, extracted_text
+                FROM ai_attachments
+                WHERE id = ANY($1) AND conversation_id = $2 AND user_id = $3
+                ORDER BY created_at ASC
+                "#,
+            )
+            .bind(&attachment_ids)
+            .bind(conversation_id)
+            .bind(user.id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+
+        for (att_id, object_key, orig_name, mime_type, size_bytes, kind_opt, mut text_opt) in rows {
+            let kind = kind_opt.unwrap_or_else(|| "file".to_string());
+            let mut ocr_note: Option<String> = None;
+
+            if text_opt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
+                && matches!(kind.as_str(), "image" | "pdf")
+            {
+                if let Ok(bytes) = state.storage.get_object(&object_key).await {
+                    let ocr_res = tokio::time::timeout(
+                        std::time::Duration::from_secs(35),
+                        crate::ai::integrations::ocr_document_via_vision(&state, &bytes, &mime_type, &orig_name),
+                    )
+                    .await;
+                    match ocr_res {
+                        Ok(Ok(extracted)) if !extracted.trim().is_empty() => {
+                            let _ = sqlx::query("UPDATE ai_attachments SET extracted_text = $2 WHERE id = $1")
+                                .bind(att_id)
+                                .bind(&extracted)
+                                .execute(&state.db)
+                                .await;
+                            text_opt = Some(extracted);
+                        }
+                        Ok(Ok(_)) => {
+                            ocr_note = Some("No readable text was detected in the file.".into());
+                        }
+                        Ok(Err(e)) => {
+                            ocr_note = Some(format!("Automatic OCR unavailable: {e}"));
+                        }
+                        Err(_) => {
+                            ocr_note = Some("Automatic OCR timed out; file is saved for download.".into());
+                        }
+                    }
+                }
+            }
+
+            let is_image = mime_type.starts_with("image/")
+                && crate::storage::is_safe_inline_mime(&mime_type);
+            let char_count = text_opt.as_ref().map(|s| s.chars().count()).unwrap_or(0);
+            attached_meta.push(json!({
+                "id": att_id,
+                "original_name": orig_name,
+                "mime_type": mime_type,
+                "size_bytes": size_bytes,
+                "download_url": format!("/api/v1/ai/attachments/{att_id}/download"),
+                "is_image": is_image,
+                "extracted_kind": kind,
+                "char_count": char_count
+            }));
+            attached_ids_loaded.push(att_id);
+
+            let mut block = format!(
+                "- File: `{orig_name}` | type: `{mime_type}` | kind: `{kind}` | size: {size_bytes} bytes | attachment_id: `{att_id}`"
+            );
+            if let Some(txt) = text_opt.filter(|s| !s.trim().is_empty()) {
+                if total_extracted_budget > 0 {
+                    let take = txt.chars().count().min(total_extracted_budget);
+                    let snippet: String = txt.chars().take(take).collect();
+                    let truncated_tag = if take < txt.chars().count() {
+                        "\n[...truncated to fit prompt budget]"
+                    } else {
+                        ""
+                    };
+                    total_extracted_budget = total_extracted_budget.saturating_sub(take);
+                    block.push_str(&format!("\nExtracted content:\n```\n{snippet}{truncated_tag}\n```"));
+                } else {
+                    block.push_str("\n(Content omitted due to prompt size limit; use file reading tools with attachment_id if needed.)");
+                }
+            } else if let Some(note) = ocr_note {
+                block.push_str(&format!("\nNote: {note}"));
+            } else if kind == "audio" || kind == "video" {
+                block.push_str("\nNote: Use speech_to_text / video_transcribe with this attachment_id to transcribe it.");
+            } else if kind == "legacy_office" {
+                block.push_str("\nNote: Legacy binary Office format (.xls/.doc/.ppt) stored safely for download; ask user to export as .xlsx/.docx/.pptx for full table/text parsing.");
+            } else {
+                block.push_str("\nNote: File stored safely for download; no inline text preview was extracted.");
+            }
+            attached_prompt_parts.push(block);
+        }
+    }
+
+    // 2b. Persist current user message and link attached files.
+    let attachments_json = Value::Array(attached_meta.clone());
     let (user_message_id,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO ai_messages (conversation_id, role, content) VALUES ($1, 'user', $2) RETURNING id",
+        "INSERT INTO ai_messages (conversation_id, role, content, attachments) VALUES ($1, 'user', $2, $3) RETURNING id",
     )
     .bind(conversation_id)
     .bind(&user_message)
+    .bind(&attachments_json)
     .fetch_one(&state.db)
     .await?;
+
+    if !attached_ids_loaded.is_empty() {
+        let _ = sqlx::query(
+            "UPDATE ai_attachments SET message_id = $1 WHERE id = ANY($2) AND conversation_id = $3 AND user_id = $4",
+        )
+        .bind(user_message_id)
+        .bind(&attached_ids_loaded)
+        .bind(conversation_id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await;
+    }
 
     // 3. Assemble system prompt with IST date, knowledge chunks, and active patient context.
     let mut system_prompt = assemble_system_prompt(
@@ -197,6 +318,43 @@ pub async fn run_agent(
         ));
     }
 
+    // Include a concise index of previously uploaded files in this conversation for follow-up questions.
+    let prev_files: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT id, original_name, mime_type, extracted_kind
+        FROM ai_attachments
+        WHERE conversation_id = $1 AND user_id = $2
+        ORDER BY created_at DESC
+        LIMIT 12
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    if !prev_files.is_empty() {
+        let mut listing = String::from("\n## Files Attached in This Conversation\n");
+        for (fid, fname, fmime, fkind) in prev_files {
+            listing.push_str(&format!(
+                "- `{fname}` ({fmime}, kind: {}, attachment_id: `{fid}`)\n",
+                fkind.as_deref().unwrap_or("file")
+            ));
+        }
+        listing.push_str("Use these attachment_ids with read_xlsx, read_pptx, read_scanned_pdf, image_ocr, speech_to_text, or video_transcribe when needed.\n");
+        system_prompt.push_str(&listing);
+    }
+
+    let llm_user_content = if attached_prompt_parts.is_empty() {
+        user_message.clone()
+    } else {
+        format!(
+            "{}\n\n[Attached Files]\n{}",
+            user_message,
+            attached_prompt_parts.join("\n\n")
+        )
+    };
+
     let mut messages = vec![ChatCompletionMessage {
         role: "system".into(),
         content: Some(system_prompt),
@@ -213,7 +371,7 @@ pub async fn run_agent(
     }
     messages.push(ChatCompletionMessage {
         role: "user".into(),
-        content: Some(user_message.clone()),
+        content: Some(llm_user_content),
         tool_calls: None,
         tool_call_id: None,
     });
@@ -238,7 +396,12 @@ pub async fn run_agent(
 
     for iter in 0..max_iters {
         iterations = iter + 1;
-        let tools = select_openai_tools_for_query(&user_message, &discovered_extra);
+        let tool_query = if has_attachments {
+            format!("{user_message} attached file")
+        } else {
+            user_message.clone()
+        };
+        let tools = select_openai_tools_for_query(&tool_query, &discovered_extra);
 
         let turn = state
             .llm
@@ -496,6 +659,7 @@ pub async fn run_agent(
         tool_iterations: iterations as i32,
         latency_ms,
         switched_from,
+        user_attachments: attached_meta,
     })
 }
 

@@ -8,7 +8,9 @@ import {
   ChevronDown,
   FlaskConical,
   History,
+  Loader2,
   MessageSquare,
+  Paperclip,
   Pencil,
   Plus,
   ReceiptText,
@@ -16,6 +18,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
   UserCheck,
   X,
 } from "lucide-react";
@@ -23,9 +26,26 @@ import { apiFetch, streamAiChat } from "../lib/api";
 import { useAppStore } from "../store/appStore";
 import { MelmaMark } from "../components/MelmaMark";
 import { AssistantReply, type AiMessageItem } from "../components/AssistantReply";
+import {
+  MessageAttachmentList,
+  PendingAttachmentChip,
+  isPreviewableImage,
+  type ChatAttachmentItem,
+} from "../components/AttachmentChip";
 import { ChatTurnRail } from "../components/ChatTurnRail";
 import { Badge } from "../components/ui/primitives";
 import { cn } from "../lib/utils";
+
+interface PendingUpload {
+  tempId: string;
+  name: string;
+  mime: string;
+  size: number;
+  previewUrl?: string;
+  uploading: boolean;
+  error?: string;
+  meta?: ChatAttachmentItem & { conversation_id: string };
+}
 
 interface ActivePatientContext {
   uhid?: string;
@@ -211,11 +231,20 @@ export function AiAssistantPage() {
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [highlightTurnId, setHighlightTurnId] = useState<string | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<PendingUpload[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const convIdRef = useRef<string | null>(null);
   const autoFollowRef = useRef(true);
+
+  useEffect(() => {
+    convIdRef.current = conversationId;
+  }, [conversationId]);
 
   const providersQuery = useQuery({
     queryKey: ["ai-providers"],
@@ -323,9 +352,82 @@ export function AiAssistantPage() {
     setEditingDraft("");
   };
 
+  const clearPendingFiles = (revoke = true) => {
+    setPendingFiles((prev) => {
+      if (revoke) {
+        prev.forEach((p) => {
+          if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+        });
+      }
+      return [];
+    });
+  };
+
+  const handleFilesSelected = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+
+    const placeholders: PendingUpload[] = files.map((file, idx) => ({
+      tempId: `tmp-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+      name: file.name || `file-${idx + 1}`,
+      mime: file.type || "application/octet-stream",
+      size: file.size,
+      previewUrl: isPreviewableImage(file.type, file.name) ? URL.createObjectURL(file) : undefined,
+      uploading: true,
+    }));
+    setPendingFiles((prev) => [...prev, ...placeholders]);
+
+    let activeConvId = convIdRef.current;
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const tempId = placeholders[i].tempId;
+      try {
+        const fd = new FormData();
+        if (activeConvId) fd.append("conversation_id", activeConvId);
+        fd.append("file", file);
+        const meta = await apiFetch<ChatAttachmentItem & { conversation_id: string }>(
+          "/api/v1/ai/attachments",
+          { method: "POST", body: fd }
+        );
+        if (!activeConvId && meta.conversation_id) {
+          activeConvId = meta.conversation_id;
+          convIdRef.current = meta.conversation_id;
+          setConversationId(meta.conversation_id);
+          queryClient.invalidateQueries({ queryKey: ["ai-history"] });
+        }
+        setPendingFiles((prev) =>
+          prev.map((p) =>
+            p.tempId === tempId
+              ? { ...p, uploading: false, meta, name: meta.original_name, mime: meta.mime_type, size: meta.size_bytes }
+              : p
+          )
+        );
+      } catch (err: any) {
+        setPendingFiles((prev) =>
+          prev.map((p) =>
+            p.tempId === tempId
+              ? { ...p, uploading: false, error: err?.message || "Upload failed" }
+              : p
+          )
+        );
+      }
+    }
+  };
+
+  const removePendingFile = async (tempId: string) => {
+    const target = pendingFiles.find((p) => p.tempId === tempId);
+    setPendingFiles((prev) => prev.filter((p) => p.tempId !== tempId));
+    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    if (target?.meta?.id) {
+      await apiFetch(`/api/v1/ai/attachments/${target.meta.id}`, { method: "DELETE" }).catch(() => {});
+    }
+  };
+
   const startNewInquiry = () => {
     if (isRunning) abortRef.current?.abort();
     cancelEditing();
+    clearPendingFiles(true);
+    convIdRef.current = null;
     setConversationId(null);
     setPatientContext(null);
     setMessages([]);
@@ -336,7 +438,9 @@ export function AiAssistantPage() {
   const loadConversation = async (id: string) => {
     if (isRunning) abortRef.current?.abort();
     cancelEditing();
+    clearPendingFiles(true);
     setHistoryOpen(false);
+    convIdRef.current = id;
     setConversationId(id);
     setShowScrollDown(false);
     setActiveTurnId(null);
@@ -357,6 +461,7 @@ export function AiAssistantPage() {
         model: m.model,
         latency_ms: m.latency_ms,
         structured_cards: Array.isArray(m.structured_cards) ? m.structured_cards : [],
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
         animateReply: m.role === "assistant" && Boolean(m.content),
         completed: true,
       }))
@@ -383,15 +488,26 @@ export function AiAssistantPage() {
     setPatientContext(null);
   };
 
+  const isUploadingFiles = pendingFiles.some((p) => p.uploading);
+  const readyAttachments = pendingFiles.filter((p) => !p.uploading && !p.error && p.meta);
+
   const sendQuestion = async (raw?: string, editTargetId?: string) => {
-    const q = (raw ?? input).trim();
-    if (!q || isRunning) return;
     const isEdit = Boolean(editTargetId && conversationId);
+    const attachedForSend = isEdit ? [] : readyAttachments.map((p) => p.meta!);
+    const rawText = (raw ?? input).trim();
+    if (isRunning || isUploadingFiles) return;
+    if (!rawText && attachedForSend.length === 0) return;
+
+    const q = rawText || "Please review and summarize the attached file(s).";
     const prevMessagesSnapshot = messages;
     const prevCtxSnapshot = patientContext;
 
-    if (!isEdit) setInput("");
-    else cancelEditing();
+    if (!isEdit) {
+      setInput("");
+      clearPendingFiles(true);
+    } else {
+      cancelEditing();
+    }
     setHistoryOpen(false);
     autoFollowRef.current = true;
 
@@ -407,14 +523,14 @@ export function AiAssistantPage() {
         : prev;
       return [
         ...base,
-        { id: userMsgId, role: "user", content: q },
+        { id: userMsgId, role: "user", content: q, attachments: attachedForSend },
         {
           id: aiMsgId,
           role: "assistant",
           content: "",
           tool_trace: [],
           structured_cards: [],
-          status_label: isEdit ? "Clearing last turn & re-checking" : "Understanding request",
+          status_label: isEdit ? "Clearing last turn & re-checking" : attachedForSend.length > 0 ? "Reading attached files" : "Understanding request",
         },
       ];
     });
@@ -428,9 +544,12 @@ export function AiAssistantPage() {
       await streamAiChat(
         {
           message: q,
-          conversation_id: conversationId,
+          conversation_id: convIdRef.current ?? conversationId,
           provider: selectedProvider,
           stream: true,
+          ...(attachedForSend.length > 0
+            ? { attachment_ids: attachedForSend.map((a) => a.id) }
+            : {}),
           ...(isEdit
             ? {
                 edit_last_turn: true,
@@ -514,7 +633,13 @@ export function AiAssistantPage() {
             setMessages((prev) =>
               prev.map((m) => {
                 if (m.id === userMsgId && data.user_message_id) {
-                  return { ...m, id: data.user_message_id };
+                  return {
+                    ...m,
+                    id: data.user_message_id,
+                    attachments: Array.isArray(data.user_attachments) && data.user_attachments.length > 0
+                      ? data.user_attachments
+                      : m.attachments,
+                  };
                 }
                 if (m.id !== aiMsgId) return m;
                 const finalCards = Array.isArray(data.structured_cards) && data.structured_cards.length > 0
@@ -734,7 +859,42 @@ export function AiAssistantPage() {
           </div>
         )}
 
-        <div className="glass-panel relative mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px]">
+        <div
+          className="glass-panel relative mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[30px]"
+          onDragEnter={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDragging(true);
+          }}
+          onDragOver={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+          }}
+          onDragLeave={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            dragDepthRef.current = 0;
+            setIsDragging(false);
+            if (e.dataTransfer?.files?.length) {
+              void handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+        >
+          {isDragging && (
+            <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-[24px] border-2 border-dashed border-accent bg-surface/85 backdrop-blur-md">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-accent-soft text-accent">
+                <Upload className="h-6 w-6" />
+              </span>
+              <p className="text-sm font-semibold text-ink">Drop files to attach to Melma</p>
+              <p className="text-xs text-muted">Images, PDF, DOCX, Excel, CSV, PPTX, audio, video, or any file (max 15 MB)</p>
+            </div>
+          )}
           <ChatTurnRail
             turns={userTurns}
             activeTurnId={activeTurnId}
@@ -870,6 +1030,9 @@ export function AiAssistantPage() {
                           </div>
                         ) : (
                           <>
+                            {m.attachments && m.attachments.length > 0 && (
+                              <MessageAttachmentList items={m.attachments} align="end" />
+                            )}
                             <div
                               className={cn(
                                 "user-bubble max-w-[88%] whitespace-pre-wrap rounded-[24px] rounded-br-[9px] px-4 py-3 text-[14.5px] leading-relaxed transition-shadow duration-300 sm:max-w-[78%] sm:px-[18px]",
@@ -927,12 +1090,59 @@ export function AiAssistantPage() {
               </button>
             )}
             <div className="composer-glass mx-auto max-w-3xl rounded-[26px] p-2 sm:p-2.5">
+              {pendingFiles.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-2 px-1 pt-0.5">
+                  {pendingFiles.map((pf) => (
+                    <PendingAttachmentChip
+                      key={pf.tempId}
+                      name={pf.name}
+                      mime={pf.mime}
+                      size={pf.size}
+                      previewUrl={pf.previewUrl}
+                      uploading={pf.uploading}
+                      error={pf.error}
+                      onRemove={() => void removePendingFile(pf.tempId)}
+                    />
+                  ))}
+                </div>
+              )}
               <div className="flex items-end gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleFilesSelected(e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isRunning}
+                  aria-label="Attach files"
+                  title="Attach images, PDF, DOCX, Excel, or any file (max 15 MB)"
+                  className="glass-chip icon-button mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-[15px] text-muted hover:text-accent disabled:opacity-40"
+                >
+                  {isUploadingFiles ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                  ) : (
+                    <Paperclip className="h-4 w-4" />
+                  )}
+                </button>
                 <textarea
                   ref={textareaRef}
                   rows={1}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData?.files || []);
+                    if (files.length > 0) {
+                      e.preventDefault();
+                      void handleFilesSelected(files);
+                    }
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
@@ -940,7 +1150,7 @@ export function AiAssistantPage() {
                     }
                   }}
                   placeholder={askPlaceholder}
-                  className="max-h-44 min-h-[46px] flex-1 resize-none bg-transparent px-3 py-2.5 text-[14.5px] leading-relaxed text-ink placeholder:text-subtle focus:outline-none"
+                  className="max-h-44 min-h-[46px] flex-1 resize-none bg-transparent px-2 py-2.5 text-[14.5px] leading-relaxed text-ink placeholder:text-subtle focus:outline-none"
                 />
                 {isRunning ? (
                   <button
@@ -955,7 +1165,7 @@ export function AiAssistantPage() {
                 ) : (
                   <button
                     type="submit"
-                    disabled={!input.trim()}
+                    disabled={isUploadingFiles || (!input.trim() && readyAttachments.length === 0)}
                     aria-label="Send message"
                     className="send-button icon-button flex h-11 w-11 shrink-0 items-center justify-center rounded-[17px]"
                   >
@@ -964,16 +1174,16 @@ export function AiAssistantPage() {
                 )}
               </div>
               <div className="flex items-center justify-between gap-3 px-3 pb-1 pt-0.5 text-[10.5px] text-subtle">
-                <span className="hidden sm:inline">Enter to send · Shift + Enter for a new line</span>
-                <span className="sm:hidden">Ask in plain language</span>
+                <span className="hidden sm:inline">Attach any file (15 MB) · Drag &amp; drop or paste images · Enter to send</span>
+                <span className="sm:hidden">Attach any file or ask Melma</span>
                 <span className="inline-flex shrink-0 items-center gap-1.5 font-medium">
                   <span
                     className={cn(
                       "h-1.5 w-1.5 rounded-full",
-                      isRunning ? "animate-pulse bg-accent" : "bg-emerald-500"
+                      isRunning || isUploadingFiles ? "animate-pulse bg-accent" : "bg-emerald-500"
                     )}
                   />
-                  {isRunning ? "Melma is working" : "Ready"}
+                  {isUploadingFiles ? "Uploading..." : isRunning ? "Melma is working" : "Ready"}
                 </span>
               </div>
             </div>

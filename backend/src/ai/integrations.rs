@@ -76,21 +76,55 @@ pub fn guess_mime(filename: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "xls" => "application/vnd.ms-excel",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "doc" => "application/msword",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "rtf" => "application/rtf",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "m4a" => "audio/mp4",
         "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
         "webm" => "audio/webm",
         "mp4" => "video/mp4",
-        "txt" | "md" | "csv" | "json" => "text/plain",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/x-yaml",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "txt" | "log" | "sql" | "ini" | "cfg" | "conf" | "toml" | "py" | "ts" | "tsx" | "jsx" | "rs" | "java" | "c" | "cpp" | "h" | "go" => "text/plain",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "dcm" | "dicom" => "application/dicom",
         _ => "application/octet-stream",
     }
 }
 
-/// Loads a file argument from an uploaded attachment_id (same conversation) or inline base64.
+/// Loads a file argument from an uploaded attachment_id (staff or AI conversation) or inline base64.
 pub async fn load_file_arg(
     state: &AppState,
     pool: &PgPool,
@@ -107,6 +141,17 @@ pub async fn load_file_arg(
         .fetch_optional(pool)
         .await
         .map_err(|e| format!("Attachment lookup failed: {e}"))?;
+        let row = match row {
+            Some(r) => Some(r),
+            None => sqlx::query_as(
+                "SELECT object_key, original_name, mime_type FROM ai_attachments WHERE id = $1 AND conversation_id = $2",
+            )
+            .bind(id)
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| format!("Attachment lookup failed: {e}"))?,
+        };
         let (object_key, original_name, mime_type) = row.ok_or_else(|| "Attachment not found in this conversation.".to_string())?;
         let bytes = state.storage.get_object(&object_key).await.map_err(|e| e.to_string())?;
         return Ok((original_name, mime_type, bytes));
@@ -504,14 +549,255 @@ pub fn extract_pdf_text(bytes: &[u8]) -> Result<String, String> {
     }
 }
 
+pub fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| "Invalid DOCX archive.".to_string())?;
+    let xml = read_zip_entry(&mut archive, "word/document.xml")
+        .ok_or_else(|| "DOCX missing word/document.xml.".to_string())?;
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut out = String::new();
+    let mut in_table_cell = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let qn = e.name();
+                let n = local_name(qn.as_ref());
+                if n == b"tc" {
+                    in_table_cell = true;
+                } else if n == b"tab" {
+                    out.push('\t');
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let qn = e.name();
+                let n = local_name(qn.as_ref());
+                if n == b"tab" {
+                    out.push('\t');
+                } else if n == b"br" {
+                    out.push('\n');
+                }
+            }
+            Ok(quick_xml::events::Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    out.push_str(&t);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let qn = e.name();
+                let n = local_name(qn.as_ref());
+                if n == b"tc" {
+                    in_table_cell = false;
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\t');
+                } else if n == b"tr" {
+                    while out.ends_with([' ', '\t']) {
+                        out.pop();
+                    }
+                    out.push('\n');
+                } else if n == b"p" && !in_table_cell {
+                    out.push('\n');
+                } else if n == b"p" && in_table_cell {
+                    out.push(' ');
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let cleaned = out
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cleaned.is_empty() {
+        return Err("No readable text found inside DOCX.".into());
+    }
+    Ok(cleaned)
+}
+
+pub fn extract_odf_text(bytes: &[u8]) -> Result<String, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| "Invalid OpenDocument archive.".to_string())?;
+    let xml = read_zip_entry(&mut archive, "content.xml")
+        .ok_or_else(|| "Document missing content.xml.".to_string())?;
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut out = String::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Text(e)) => {
+                if let Ok(t) = e.unescape() {
+                    out.push_str(&t);
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let qn = e.name();
+                let n = local_name(qn.as_ref());
+                if n == b"p" || n == b"h" || n == b"table-row" {
+                    out.push('\n');
+                } else if n == b"table-cell" {
+                    out.push('\t');
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    let cleaned = out
+        .lines()
+        .map(|l| l.trim_end())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if cleaned.is_empty() {
+        return Err("No readable text found inside OpenDocument file.".into());
+    }
+    Ok(cleaned)
+}
+
+fn truncate_chars(s: String, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s;
+    }
+    let cut: String = s.chars().take(max_chars).collect();
+    format!("{cut}\n... [truncated to {max_chars} chars]")
+}
+
+fn format_workbook_as_text(wb: &Value) -> String {
+    let mut out = String::new();
+    if let Some(sheets) = wb.get("sheets").and_then(|v| v.as_array()) {
+        for sheet in sheets {
+            let name = sheet.get("name").and_then(|v| v.as_str()).unwrap_or("Sheet");
+            let rc = sheet.get("row_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            out.push_str(&format!("### Sheet: {name} ({rc} rows)\n"));
+            if let Some(rows) = sheet.get("rows").and_then(|v| v.as_array()) {
+                for row in rows {
+                    if let Some(cells) = row.as_array() {
+                        let line = cells
+                            .iter()
+                            .map(|c| c.as_str().unwrap_or("").replace('\n', " "))
+                            .collect::<Vec<_>>()
+                            .join("\t");
+                        out.push_str(&line);
+                        out.push('\n');
+                    }
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+fn format_pptx_as_text(deck: &Value) -> String {
+    let mut out = String::new();
+    if let Some(slides) = deck.get("slides").and_then(|v| v.as_array()) {
+        for s in slides {
+            let num = s.get("slide").and_then(|v| v.as_u64()).unwrap_or(0);
+            let txt = s.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if !txt.trim().is_empty() {
+                out.push_str(&format!("### Slide {num}\n{txt}\n\n"));
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Fast synchronous content extraction for uploaded AI chat attachments.
+/// Returns `(kind, optional_extracted_text)`. Images/audio/video/scanned PDFs are tagged so the
+/// agent can run vision OCR or transcription on demand without slowing down upload requests.
+pub fn extract_attachment_content(filename: &str, mime: &str, bytes: &[u8]) -> (String, Option<String>) {
+    const MAX_CHARS: usize = 30_000;
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_low = mime.to_ascii_lowercase();
+
+    if mime_low.starts_with("image/") || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif") {
+        return ("image".to_string(), None);
+    }
+    if mime_low.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac") {
+        return ("audio".to_string(), None);
+    }
+    if mime_low.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mov" | "avi" | "mkv" | "webm") {
+        return ("video".to_string(), None);
+    }
+
+    match ext.as_str() {
+        "xlsx" | "xlsm" => match extract_xlsx(bytes) {
+            Ok(wb) => ("spreadsheet".to_string(), Some(truncate_chars(format_workbook_as_text(&wb), MAX_CHARS))),
+            Err(_) => ("spreadsheet".to_string(), None),
+        },
+        "docx" => match extract_docx_text(bytes) {
+            Ok(t) => ("docx".to_string(), Some(truncate_chars(t, MAX_CHARS))),
+            Err(_) => ("docx".to_string(), None),
+        },
+        "pptx" => match extract_pptx(bytes) {
+            Ok(d) => ("pptx".to_string(), Some(truncate_chars(format_pptx_as_text(&d), MAX_CHARS))),
+            Err(_) => ("pptx".to_string(), None),
+        },
+        "odt" | "ods" | "odp" => match extract_odf_text(bytes) {
+            Ok(t) => ("document".to_string(), Some(truncate_chars(t, MAX_CHARS))),
+            Err(_) => ("document".to_string(), None),
+        },
+        "pdf" => match extract_pdf_text(bytes) {
+            Ok(t) if t.trim().chars().count() >= 40 => ("pdf".to_string(), Some(truncate_chars(t, MAX_CHARS))),
+            _ => ("pdf".to_string(), None),
+        },
+        "xls" | "doc" | "ppt" => ("legacy_office".to_string(), None),
+        "csv" | "tsv" => match std::str::from_utf8(bytes) {
+            Ok(s) => ("spreadsheet".to_string(), Some(truncate_chars(s.to_string(), MAX_CHARS))),
+            Err(_) => ("spreadsheet".to_string(), Some(truncate_chars(String::from_utf8_lossy(bytes).to_string(), MAX_CHARS))),
+        },
+        "txt" | "md" | "markdown" | "json" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
+        | "log" | "sql" | "py" | "ts" | "tsx" | "jsx" | "rs" | "java" | "c" | "cpp" | "h" | "go"
+        | "css" | "html" | "htm" | "rtf" | "tex" | "svg" => {
+            if !bytes.contains(&0u8) {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return ("text".to_string(), Some(truncate_chars(s.to_string(), MAX_CHARS)));
+                }
+            }
+            ("text".to_string(), None)
+        }
+        _ => {
+            if mime_low.starts_with("text/") && !bytes.contains(&0u8) {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    return ("text".to_string(), Some(truncate_chars(s.to_string(), MAX_CHARS)));
+                }
+            }
+            ("file".to_string(), None)
+        }
+    }
+}
+
 // ─── Vision OCR (uses configured AI providers) ───────────────────────────────
 
 fn provider_list_for_vision(state: &AppState) -> Vec<(String, String, String)> {
-    state
+    let mut providers: Vec<_> = state
         .config
         .ai_providers
         .iter()
         .filter(|p| !p.api_key.is_empty() && !p.base_url.is_empty())
+        .collect();
+    // Prefer native multimodal providers (Gemini / OpenAI) before text-focused providers.
+    providers.sort_by_key(|p| match p.id.as_str() {
+        "gemini" => 0,
+        "openai" => 1,
+        "local" => 2,
+        "groq" => 3,
+        _ => 4,
+    });
+    providers
+        .into_iter()
         .map(|p| (p.base_url.clone(), p.api_key.clone(), p.model.clone()))
         .collect()
 }

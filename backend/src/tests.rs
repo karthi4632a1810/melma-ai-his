@@ -692,3 +692,55 @@ fn test_phase2_sql_upload_and_csv_security() {
     assert!(csv.contains("-3.5"), "negative number corrupted: {csv}");
     assert!(csv.contains(",-,"), "single dash corrupted: {csv}");
 }
+
+#[test]
+fn test_chat_attachment_validation_and_extraction() {
+    use crate::ai::integrations::{extract_attachment_content, extract_docx_text};
+    use crate::storage::{is_safe_inline_mime, safe_download_headers, validate_chat_attachment};
+    use std::io::Write;
+
+    let max = 15 * 1024 * 1024;
+    // Allow images, PDF, CSV, legacy XLS, archives, and unknown safe extensions.
+    let (name, mime) = validate_chat_attachment("Lab Report (1).pdf", "application/octet-stream", b"%PDF-1.4\nabc", max).unwrap();
+    assert_eq!(name, "Lab_Report_1.pdf");
+    assert_eq!(mime, "application/pdf");
+    assert!(validate_chat_attachment("photo.png", "image/png", b"\x89PNG\r\n\x1a\nxxx", max).is_ok());
+    assert!(validate_chat_attachment("legacy.xls", "application/vnd.ms-excel", b"\xD0\xCF\x11\xE0data", max).is_ok());
+    assert!(validate_chat_attachment("archive.zip", "application/octet-stream", b"PK\x03\x04zipdata", max).is_ok());
+    assert!(validate_chat_attachment("scan.dcm", "", b"DICMpayload", max).is_ok());
+    assert!(validate_chat_attachment("notes.csv", "application/octet-stream", b"a,b\n1,2\n", max).is_ok());
+
+    // Block executables & spoofed files.
+    assert!(validate_chat_attachment("virus.exe", "application/octet-stream", b"MZ\x90\x00", max).is_err());
+    assert!(validate_chat_attachment("script.sh", "text/plain", b"#!/bin/sh", max).is_err());
+    assert!(validate_chat_attachment("fake.pdf", "application/pdf", b"<html>bad</html>", max).is_err());
+    assert!(validate_chat_attachment("disguised.txt", "text/plain", b"\x7fELF\x02\x01", max).is_err());
+
+    // Safe inline vs forced attachment download headers.
+    assert!(is_safe_inline_mime("image/png"));
+    assert!(is_safe_inline_mime("application/pdf"));
+    assert!(!is_safe_inline_mime("image/svg+xml"));
+    assert!(!is_safe_inline_mime("text/html"));
+    let svg_hdrs = safe_download_headers("evil.svg", "image/svg+xml");
+    assert!(svg_hdrs.iter().any(|(k, v)| k == "content-disposition" && v.starts_with("attachment;")));
+    assert!(svg_hdrs.iter().any(|(k, v)| k == "content-type" && v == "application/octet-stream"));
+
+    // Minimal DOCX fixture with paragraph + table.
+    let mut dbuf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut dbuf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("word/document.xml", opts).unwrap();
+        zw.write_all(br#"<w:document><w:body><w:p><w:r><w:t>Discharge Summary</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hb</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>11.2</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#).unwrap();
+        zw.finish().unwrap();
+    }
+    let docx_text = extract_docx_text(&dbuf).unwrap();
+    assert!(docx_text.contains("Discharge Summary") && docx_text.contains("Hb\t11.2"), "got: {docx_text}");
+    let (kind, preview) = extract_attachment_content("summary.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", &dbuf);
+    assert_eq!(kind, "docx");
+    assert!(preview.unwrap().contains("11.2"));
+
+    let (ikind, ipreview) = extract_attachment_content("xray.png", "image/png", b"\x89PNG\r\n\x1a\n");
+    assert_eq!(ikind, "image");
+    assert!(ipreview.is_none());
+}

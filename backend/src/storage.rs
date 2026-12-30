@@ -100,6 +100,138 @@ pub fn validate_upload_bytes(
     Ok(safe_name)
 }
 
+const BLOCKED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "so", "dylib", "bat", "cmd", "com", "msi", "msp", "scr", "ps1", "psm1", "vbs",
+    "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "jar", "app", "deb", "rpm", "sh", "bash",
+];
+
+/// Permits images, PDF, DOCX, Excel, PPTX, audio, video, archives, data files, and any other
+/// non-executable file while still blocking executable binaries/scripts and spoofed headers.
+pub fn validate_chat_attachment(
+    filename: &str,
+    mime_type: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> AppResult<(String, String)> {
+    if bytes.is_empty() {
+        return Err(AppError::Validation("Uploaded file cannot be empty.".into()));
+    }
+    if bytes.len() > max_bytes {
+        return Err(AppError::Validation(format!(
+            "File exceeds maximum allowed size of {} MB.",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+
+    // Strip any directory components from the client-provided filename.
+    let base_name = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
+    let mut safe_name = String::with_capacity(base_name.len().min(96));
+    for c in base_name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            safe_name.push(c);
+        } else if c.is_whitespace() {
+            safe_name.push('_');
+        }
+        if safe_name.len() >= 96 {
+            break;
+        }
+    }
+    let safe_name = safe_name.trim_matches('.').to_string();
+    if safe_name.is_empty() {
+        return Err(AppError::Validation("Invalid filename.".into()));
+    }
+
+    let ext = safe_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ext.is_empty() && BLOCKED_EXECUTABLE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(AppError::Validation(format!(
+            "Executable or script files ('.{ext}') cannot be uploaded."
+        )));
+    }
+
+    // Block raw PE (MZ) and ELF native executables even if renamed.
+    if bytes.starts_with(b"MZ") || bytes.starts_with(b"\x7fELF") {
+        return Err(AppError::Validation(
+            "Executable binary content is not allowed.".into(),
+        ));
+    }
+
+    // Guard core document/image types against blatant content spoofing.
+    let magic_ok = match ext.as_str() {
+        "pdf" => bytes.starts_with(b"%PDF-"),
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(b"\xFF\xD8\xFF"),
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "docx" | "xlsx" | "xlsm" | "pptx" | "odt" | "ods" | "odp" => {
+            bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+        }
+        _ => true,
+    };
+    if !magic_ok {
+        return Err(AppError::Validation(format!(
+            "File content does not match declared extension '.{ext}'."
+        )));
+    }
+
+    let raw_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let final_mime = if raw_mime.is_empty() || raw_mime == "application/octet-stream" {
+        crate::ai::integrations::guess_mime(&safe_name).to_string()
+    } else {
+        raw_mime
+    };
+
+    Ok((safe_name, final_mime))
+}
+
+/// Returns true only for MIME types safe to display inline in browser (`<img>` / PDF iframe).
+pub fn is_safe_inline_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+    )
+}
+
+/// Returns safe `Content-Disposition` and headers for serving uploaded files without XSS risk.
+pub fn safe_download_headers(original_name: &str, mime_type: &str) -> Vec<(axum::http::header::HeaderName, String)> {
+    let clean_name: String = original_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(96)
+        .collect();
+    let fname = if clean_name.is_empty() { "download.bin".to_string() } else { clean_name };
+    let clean_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("application/octet-stream")
+        .trim()
+        .to_ascii_lowercase();
+    let inline = is_safe_inline_mime(&clean_mime);
+    let disp = if inline {
+        format!("inline; filename=\"{fname}\"")
+    } else {
+        format!("attachment; filename=\"{fname}\"")
+    };
+    let served_mime = if clean_mime.is_empty() || (!inline && clean_mime.contains("html")) || clean_mime.contains("svg") {
+        "application/octet-stream".to_string()
+    } else {
+        clean_mime
+    };
+    vec![
+        (axum::http::header::CONTENT_TYPE, served_mime),
+        (axum::http::header::CONTENT_DISPOSITION, disp),
+        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (axum::http::header::CACHE_CONTROL, "private, no-store".to_string()),
+    ]
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
