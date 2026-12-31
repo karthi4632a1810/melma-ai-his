@@ -50,6 +50,24 @@ location ~ ^/api/v1/(ai/)?attachments/[^/]+/download$ {
     add_header Cache-Control "private, no-store" always;
 }
 
+# Independent Image Generation Connector & Experimental Google Flow Browser API
+# Uses Docker DNS variable so nginx still starts cleanly if image-connector is paused.
+location ~ ^/api/(images|providers|browser/flow)(/|$) {
+    limit_req zone=api_limit burst=40 nodelay;
+    resolver 127.0.0.11 valid=30s ipv6=off;
+    set $img_connector http://image-connector:8095;
+    proxy_pass $img_connector;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 180s;
+    client_max_body_size 18m;
+}
+
 # REST & SSE API
 location /api/ {
     limit_req zone=api_limit burst=40 nodelay;

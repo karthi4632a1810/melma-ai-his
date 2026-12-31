@@ -1,0 +1,32 @@
+# Isolated Playwright Chromium browser worker for the experimental Google Flow connector.
+# Kept separate from image-connector and main backend with restricted volumes and no public CDP ports.
+FROM mcr.microsoft.com/playwright:v1.52.0-noble
+
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb \
+      x11vnc \
+      fluxbox \
+      novnc \
+      websockify \
+      ca-certificates \
+      curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json ./
+RUN npm install --omit=dev && npm cache clean --force
+
+COPY src ./src
+COPY scripts/start-flow-worker.sh /usr/local/bin/start-flow-worker.sh
+RUN chmod +x /usr/local/bin/start-flow-worker.sh \
+    && mkdir -p /data/flow-profile /data/flow-downloads \
+    && chown -R pwuser:pwuser /app /data
+
+USER pwuser
+
+EXPOSE 8096
+HEALTHCHECK --interval=20s --timeout=5s --retries=5 \
+  CMD curl -fsS http://127.0.0.1:8096/health || exit 1
+
+CMD ["/usr/local/bin/start-flow-worker.sh"]

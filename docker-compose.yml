@@ -163,6 +163,8 @@ services:
       TINYASR_URL: ${TINYASR_URL:-http://tinyasr:8090}
       TINYASR_DEFAULT_LANG: ${TINYASR_DEFAULT_LANG:-ta}
       TINYASR_BEAM: ${TINYASR_BEAM:-4}
+      IMAGE_CONNECTOR_URL: ${IMAGE_CONNECTOR_URL:-http://image-connector:8095}
+      IMAGE_CONNECTOR_INTERNAL_KEY: ${IMAGE_CONNECTOR_INTERNAL_KEY:-}
       MINIO_ENDPOINT: http://minio:9000
       MINIO_PUBLIC_ENDPOINT: http://127.0.0.1:${MINIO_PORT:-6022}
       MINIO_BUCKET: ${MINIO_BUCKET:-aph-chat-attachments}
@@ -211,6 +213,94 @@ services:
     networks:
       - aph_internal
 
+  # Independent Node.js + Fastify + BullMQ image-generation connector.
+  # Shares Melma AI PostgreSQL, Redis, and JWT/CSRF session authentication cleanly.
+  image-connector:
+    build:
+      context: ./services/image-connector
+      dockerfile: Dockerfile
+    container_name: aph-his-image-connector
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      IMAGE_CONNECTOR_HOST: "0.0.0.0"
+      IMAGE_CONNECTOR_PORT: "8095"
+      DATABASE_URL: postgres://${POSTGRES_USER:-aph}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-aph_his_chat}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      IMAGE_CONNECTOR_INTERNAL_KEY: ${IMAGE_CONNECTOR_INTERNAL_KEY:-}
+      CONNECTOR_ENCRYPTION_KEY: ${CONNECTOR_ENCRYPTION_KEY:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:1022,http://127.0.0.1:1022,https://localhost:8022,https://127.0.0.1:8022}
+      IMAGE_STORAGE_DRIVER: ${IMAGE_STORAGE_DRIVER:-local}
+      IMAGE_STORAGE_LOCAL_DIR: /data/images
+      IMAGE_MAX_BYTES: ${IMAGE_MAX_BYTES:-15728640}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_REGION: ${R2_REGION:-auto}
+      POLLINATIONS_ENABLED: ${POLLINATIONS_ENABLED:-true}
+      POLLINATIONS_BASE_URL: ${POLLINATIONS_BASE_URL:-https://image.pollinations.ai}
+      POLLINATIONS_MODEL: ${POLLINATIONS_MODEL:-flux}
+      POLLINATIONS_API_KEY: ${POLLINATIONS_API_KEY:-}
+      GEMINI_IMAGE_ENABLED: ${GEMINI_IMAGE_ENABLED:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_IMAGE_BASE_URL: ${GEMINI_IMAGE_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
+      GEMINI_IMAGE_MODEL: ${GEMINI_IMAGE_MODEL:-gemini-2.0-flash-exp-image-generation}
+      FLOW_EXPERIMENTAL_ENABLED: ${FLOW_EXPERIMENTAL_ENABLED:-false}
+      FLOW_URL: ${FLOW_URL:-https://labs.google/fx/tools/flow}
+      FLOW_BROWSER_WORKER_URL: http://flow-browser-worker:8096
+      FLOW_VIEWER_URL: ${FLOW_VIEWER_URL:-http://127.0.0.1:9022/vnc.html?autoconnect=true}
+    volumes:
+      - aph_image_storage:/data/images
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    networks:
+      - aph_internal
+
+  # Isolated experimental Playwright Chromium worker for user-operated Google Flow.
+  # Opt-in via: docker compose --profile flow-browser up -d --build flow-browser-worker
+  # Holds NO database, Redis, HIS, or JWT secrets. No Chromium CDP port is exposed.
+  flow-browser-worker:
+    profiles: ["flow-browser"]
+    build:
+      context: ./services/image-connector
+      dockerfile: Dockerfile.browser-worker
+    container_name: aph-his-flow-browser
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      FLOW_WORKER_HOST: "0.0.0.0"
+      FLOW_WORKER_PORT: "8096"
+      IMAGE_CONNECTOR_API_URL: http://image-connector:8095
+      IMAGE_CONNECTOR_INTERNAL_KEY: ${IMAGE_CONNECTOR_INTERNAL_KEY:-}
+      FLOW_URL: ${FLOW_URL:-https://labs.google/fx/tools/flow}
+      FLOW_PROFILE_DIR: /data/flow-profile
+      FLOW_DOWNLOAD_DIR: /data/flow-downloads
+      FLOW_HEADLESS: ${FLOW_HEADLESS:-false}
+      FLOW_NOVNC_ENABLED: ${FLOW_NOVNC_ENABLED:-true}
+      FLOW_VIEWER_URL: ${FLOW_VIEWER_URL:-http://127.0.0.1:9022/vnc.html?autoconnect=true}
+      FLOW_ALLOWED_HOSTS: ${FLOW_ALLOWED_HOSTS:-labs.google,flow.google,accounts.google.com,myaccount.google.com,aitestkitchen.withgoogle.com}
+      IMAGE_MAX_BYTES: ${IMAGE_MAX_BYTES:-15728640}
+    volumes:
+      - aph_flow_profile:/data/flow-profile
+      - aph_flow_downloads:/data/flow-downloads
+    ports:
+      # Loopback-only noVNC viewer for manual Google sign-in; NEVER bind to 0.0.0.0 publicly.
+      - "127.0.0.1:${FLOW_NOVNC_PORT:-9022}:6080"
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - aph_internal
+
   nginx:
     image: ${NGINX_IMAGE:-nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0}
     container_name: aph-his-nginx
@@ -240,6 +330,9 @@ volumes:
   aph_pg_data:
   aph_redis_data:
   aph_minio_data:
+  aph_image_storage:
+  aph_flow_profile:
+  aph_flow_downloads:
 
 networks:
   aph_internal:

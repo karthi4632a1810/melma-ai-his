@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import {
   Activity,
   BookOpen,
+  Image as ImageIcon,
   LogOut,
   Menu,
   MessageSquare,
@@ -21,6 +22,7 @@ import { AiAssistantPage } from "./pages/AiAssistantPage";
 import { StaffChatPage } from "./pages/StaffChatPage";
 import { PatientExplorerPage } from "./pages/PatientExplorerPage";
 import { KnowledgePage } from "./pages/KnowledgePage";
+import { ImageStudioPage } from "./pages/ImageStudioPage";
 import { ToolRegistryPage } from "./pages/ToolRegistryPage";
 import { AdminAuditPage } from "./pages/AdminAuditPage";
 import { cn } from "./lib/utils";
@@ -29,6 +31,7 @@ const NAV_ITEMS: { id: ActiveView; label: string; icon: any; adminOnly?: boolean
   { id: "assistant", label: "AI Assistant", icon: Sparkles },
   { id: "staff_chat", label: "Staff Chat", icon: MessageSquare },
   { id: "patients", label: "OP / IP Explorer", icon: Activity },
+  { id: "images", label: "Image Studio", icon: ImageIcon },
   { id: "knowledge", label: "AI Knowledge", icon: BookOpen },
   { id: "tools", label: "Tools", icon: Wrench, adminOnly: true },
   { id: "admin", label: "Admin & Audit", icon: Shield, adminOnly: true },
@@ -217,6 +220,7 @@ export default function App() {
           {activeView === "assistant" && <AiAssistantPage />}
           {activeView === "staff_chat" && <StaffChatPage />}
           {activeView === "patients" && <PatientExplorerPage />}
+          {activeView === "images" && <ImageStudioPage />}
           {activeView === "knowledge" && <KnowledgePage />}
           {activeView === "tools" && user.role === "admin" && <ToolRegistryPage />}
           {activeView === "admin" && user.role === "admin" && <AdminAuditPage />}

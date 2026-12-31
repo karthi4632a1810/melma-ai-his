@@ -6,6 +6,7 @@ import { downloadExportFile, generateCustomExport } from "../lib/api";
 import { EXPORT_FORMATS, ExportModal, extractCardRows, type ExportFormat } from "./ExportModal";
 import { ReportPreviewModal, type ReportPreviewTarget } from "./ReportPreviewModal";
 import { MessageAttachmentList } from "./AttachmentChip";
+import { GeneratedImageJobCard } from "./GeneratedImageJobCard";
 
 function FlagBadge({ flag }: { flag?: string | null }) {
   if (!flag) return null;
@@ -30,6 +31,17 @@ export function StructuredHospitalCard({
   const [reportTarget, setReportTarget] = useState<ReportPreviewTarget | null>(null);
 
   if (!card || !card.type) return null;
+
+  // Live image generation job card emitted by Melma's unified generate_image tool.
+  if (card.type === "generated_image_job" && card.data) {
+    return (
+      <GeneratedImageJobCard
+        initialJob={card.data}
+        resultNumber={card.resultNumber}
+        compact
+      />
+    );
+  }
 
   // Generated image card emitted by Melma's image_generate tool (supports full-screen preview).
   if (card.type === "generated_image" && card.data) {

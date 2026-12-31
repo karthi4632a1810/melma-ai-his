@@ -403,6 +403,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
         t("web_search", "web", "web_search", "Search public web sources (DuckDuckGo). Never include patient identifiers in the query.", json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"Max results (default 8, max 15)"}},"required":["query"]}), ALL, false),
         t("web_fetch", "web", "web_fetch", "Fetch and extract visible text from a public webpage. Blocks private/local/metadata hosts; optional WEB_FETCH_ALLOWLIST.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}), ALL, false),
         t("image_generate", "image", "image_generate", "Generate CREATIVE/ILLUSTRATIVE images only via Cloudflare Workers AI (posters, artwork, scenes, logos). NEVER use for patient details, lab reports, discharge summaries, or hospital tables — use export_data with format='png' instead.", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Detailed creative image prompt (no patient PHI)"},"size":{"type":"string","description":"e.g. 1024x1024 (flux-1-schnell outputs 1024x1024)"}},"required":["prompt"]}), ALL, false),
+        t("generate_image", "image", "generate_image", "Generate a CREATIVE/ILLUSTRATIVE image using an available provider on the independent image connector (pollinations, gemini-api, or experimental user-operated flow-experimental). NEVER use for patient PHI, lab reports, or hospital tables — use export_data with format='png' instead.", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Creative image prompt (no patient PHI)"},"provider":{"type":"string","enum":["auto","pollinations","gemini-api","flow-experimental"],"description":"Provider ID (default auto)"},"width":{"type":"integer","description":"Width in pixels (256-2048, default 1024)"},"height":{"type":"integer","description":"Height in pixels (256-2048, default 1024)"},"count":{"type":"integer","description":"Number of images (1-4, default 1)"}},"required":["prompt"]}), ALL, false),
         t("image_ocr", "image", "image_ocr", "OCR text extraction from uploaded images using the configured vision AI provider.", file_input_schema(json!({})), ALL, true),
         t("speech_to_text", "audio", "speech_to_text", "Transcribe audio recordings locally via tinyasr (Tamil/Telugu/Kannada/Malayalam + inline English) with Sarvam AI / Groq Whisper fallback.", file_input_schema(json!({"audio_base64":{"type":"string"},"language":{"type":"string","description":"Optional ISO language code e.g. ta, ta-IN, te, kn, ml"},"model":{"type":"string"}})), CLINICAL, true),
         t("text_to_speech", "audio", "text_to_speech", "Convert text replies to spoken WAV audio via Sarvam AI (SARVAM_API_URL / SARVAM_API_KEY).", json!({"type":"object","properties":{"text":{"type":"string"},"language_code":{"type":"string","description":"e.g. ta-IN or en-IN (default en-IN)"},"speaker":{"type":"string","description":"e.g. anushka"},"pace":{"type":"number"}},"required":["text"]}), ALL, false),
@@ -642,7 +643,8 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
     if is_image_gen {
         chosen.insert(0, "export_data");
         if !is_data_image_request {
-            chosen.insert(1, "image_generate");
+            chosen.insert(1, "generate_image");
+            chosen.insert(2, "image_generate");
         }
     }
     if is_web {

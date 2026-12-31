@@ -10,7 +10,7 @@ export interface StaffUser {
   department_ids?: number[];
 }
 
-export type ActiveView = "assistant" | "staff_chat" | "patients" | "knowledge" | "tools" | "admin";
+export type ActiveView = "assistant" | "staff_chat" | "patients" | "images" | "knowledge" | "tools" | "admin";
 
 const LEGACY_TOKEN_KEY = "aph.auth.token";
 const USER_KEY = "aph.auth.user";

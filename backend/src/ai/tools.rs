@@ -2407,3 +2407,108 @@ pub async fn execute_tool_with_state(
         _ => err_out(tool_name, "NOT_IMPLEMENTED", &format!("Handler '{}' is not active or requires external credentials.", spec.handler_key)),
     }
 }
+        "generate_image" => {
+            let Some(prompt) = opt_str(&args, "prompt") else {
+                return err_out(tool_name, "INVALID_ARGUMENTS", "Missing required 'prompt' argument.");
+            };
+            let provider_req = opt_str(&args, "provider").unwrap_or("auto");
+            let width = args.get("width").and_then(|v| v.as_i64()).unwrap_or(1024).clamp(256, 2048);
+            let height = args.get("height").and_then(|v| v.as_i64()).unwrap_or(1024).clamp(256, 2048);
+            let count = args.get("count").and_then(|v| v.as_i64()).unwrap_or(1).clamp(1, 4);
+
+            let base_url = std::env::var("IMAGE_CONNECTOR_URL")
+                .ok()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "http://image-connector:8095".to_string());
+            let internal_key = std::env::var("IMAGE_CONNECTOR_INTERNAL_KEY").unwrap_or_default();
+            if internal_key.trim().is_empty() {
+                return err_out(tool_name, "IMAGE_CONNECTOR_UNCONFIGURED", "IMAGE_CONNECTOR_INTERNAL_KEY is not configured.");
+            }
+
+            let client = match reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => return err_out(tool_name, "HTTP_CLIENT_ERROR", &e.to_string()),
+            };
+
+            let submit = client
+                .post(format!("{base_url}/api/images/generate"))
+                .header("x-internal-service-key", internal_key.trim())
+                .header("x-user-id", user.id.to_string())
+                .header("x-user-role", user.role.as_str())
+                .header("x-username", &user.username)
+                .header("x-user-name", &user.full_name)
+                .json(&json!({
+                    "prompt": prompt,
+                    "provider": provider_req,
+                    "conversation_id": conversation_id,
+                    "width": width,
+                    "height": height,
+                    "count": count
+                }))
+                .send()
+                .await;
+
+            let resp = match submit {
+                Ok(r) => r,
+                Err(e) => return err_out(tool_name, "IMAGE_CONNECTOR_UNREACHABLE", &format!("Could not reach image-connector: {e}")),
+            };
+            let status_code = resp.status();
+            let env_val: Value = resp.json().await.unwrap_or(Value::Null);
+            if !status_code.is_success() {
+                let msg = env_val.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or("Image generation request failed.");
+                return err_out(tool_name, "IMAGE_GEN_FAILED", msg);
+            }
+
+            let mut job = env_val.get("data").cloned().unwrap_or(Value::Null);
+            let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut job_status = job.get("status").and_then(|v| v.as_str()).unwrap_or("queued").to_string();
+
+            // Wait briefly for instant API providers (pollinations/gemini-api) to complete in-turn.
+            if (job_status == "queued" || job_status == "running") && !job_id.is_empty() {
+                for _ in 0..10 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    if let Ok(pr) = client
+                        .get(format!("{base_url}/api/images/jobs/{job_id}"))
+                        .header("x-internal-service-key", internal_key.trim())
+                        .header("x-user-id", user.id.to_string())
+                        .header("x-user-role", user.role.as_str())
+                        .send()
+                        .await
+                    {
+                        if let Ok(pv) = pr.json::<Value>().await {
+                            if let Some(d) = pv.get("data") {
+                                job = d.clone();
+                                job_status = job.get("status").and_then(|v| v.as_str()).unwrap_or(&job_status).to_string();
+                                if matches!(job_status.as_str(), "completed" | "failed" | "cancelled" | "waiting_for_user") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let prov = job.get("provider_id").and_then(|v| v.as_str()).unwrap_or(provider_req);
+            let card = json!({
+                "type": "generated_image_job",
+                "data": job
+            });
+            let note = match job_status.as_str() {
+                "completed" => format!("Image generated via {prov} and displayed on screen."),
+                "waiting_for_user" => format!("Google Flow job {job_id} is waiting for you to approve, generate, and download the image in Image Studio."),
+                "failed" => job.get("error_message").and_then(|v| v.as_str()).unwrap_or("Generation failed.").to_string(),
+                _ => format!("Image generation job {job_id} is {job_status} via {prov}. Live progress is shown in the card."),
+            };
+            ok_out(
+                tool_name,
+                json!({ "job": job, "status": job_status, "provider": prov, "message": note }),
+                false,
+                None,
+                Some(card),
+                json!({ "job_id": job_id, "provider": prov, "status": job_status }),
+            )
+        }
