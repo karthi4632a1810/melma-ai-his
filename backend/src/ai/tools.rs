@@ -2240,7 +2240,72 @@ pub async fn execute_tool_with_state(
                 return err_out(tool_name, "INVALID_ARGUMENTS", "Missing required 'prompt' argument.");
             };
             match integ::generate_image(prompt, opt_str(&args, "size")).await {
-                Ok(data) => ok_out(tool_name, data, false, None, None, json!({ "generated": true })),
+                Ok(mut data) => {
+                    let b64 = data.get("image_base64").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let mime = data.get("mime_type").and_then(|v| v.as_str()).unwrap_or("image/jpeg").to_string();
+                    let ext = data.get("ext").and_then(|v| v.as_str()).unwrap_or("jpg").to_string();
+                    let provider = data.get("provider").and_then(|v| v.as_str()).unwrap_or("cloudflare").to_string();
+                    let model = data.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let size = data.get("size").and_then(|v| v.as_str()).unwrap_or("1024x1024").to_string();
+
+                    // Persist generated image to MinIO + ai_attachments so it renders cleanly in a UI card
+                    // without stuffing large base64 strings back into the LLM context.
+                    let mut card: Option<Value> = None;
+                    if !b64.is_empty() {
+                        if let Ok(img_bytes) = integ::b64_decode(&b64) {
+                            if !img_bytes.is_empty() {
+                                state.storage.ensure_bucket().await;
+                                let fname = format!("generated_{}.{}", &uuid::Uuid::new_v4().simple().to_string()[..8], ext);
+                                let obj_key = format!("ai/{conversation_id}/{}-{fname}", uuid::Uuid::new_v4());
+                                if let Ok(sha) = state.storage.put_object(&obj_key, &img_bytes, &mime).await {
+                                    if let Ok((att_id,)) = sqlx::query_as::<_, (uuid::Uuid,)>(
+                                        r#"
+                                        INSERT INTO ai_attachments
+                                          (conversation_id, user_id, object_key, original_name, mime_type, size_bytes, sha256_hex, extracted_kind)
+                                        VALUES ($1, $2, $3, $4, $5, $6, $7, 'image')
+                                        RETURNING id
+                                        "#,
+                                    )
+                                    .bind(conversation_id)
+                                    .bind(user.id)
+                                    .bind(&obj_key)
+                                    .bind(&fname)
+                                    .bind(&mime)
+                                    .bind(img_bytes.len() as i64)
+                                    .bind(&sha)
+                                    .fetch_one(&state.db)
+                                    .await
+                                    {
+                                        let dl = format!("/api/v1/ai/attachments/{att_id}/download");
+                                        if let Some(obj) = data.as_object_mut() {
+                                            obj.remove("image_base64");
+                                            obj.insert("attachment_id".into(), json!(att_id));
+                                            obj.insert("filename".into(), json!(fname));
+                                            obj.insert("download_url".into(), json!(dl));
+                                            obj.insert("size_bytes".into(), json!(img_bytes.len()));
+                                        }
+                                        card = Some(json!({
+                                            "type": "generated_image",
+                                            "data": {
+                                                "id": att_id,
+                                                "original_name": fname,
+                                                "mime_type": mime,
+                                                "size_bytes": img_bytes.len(),
+                                                "download_url": dl,
+                                                "is_image": true,
+                                                "prompt": prompt,
+                                                "provider": provider,
+                                                "model": model,
+                                                "size": size
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ok_out(tool_name, data, false, None, card, json!({ "generated": true, "provider": provider, "model": model }))
+                }
                 Err(e) => err_out(tool_name, "IMAGE_GEN_FAILED", &e),
             }
         }
