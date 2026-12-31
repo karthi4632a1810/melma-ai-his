@@ -773,3 +773,46 @@ fn test_pdf_junk_guard_and_attachment_patient_override() {
     assert!(attachment_differs_from_active_patient(&full, Some("6267325"), Some("IP07043377")));
     assert!(!attachment_differs_from_active_patient(&full, Some("6265955"), Some("IP07043293")));
 }
+
+#[test]
+fn test_attachment_preview_payloads_and_csp_headers() {
+    use crate::ai::integrations::build_attachment_preview_json;
+    use crate::storage::safe_download_headers;
+
+    // PDF inline preview allows same-origin iframe framing (frame-ancestors 'self').
+    let pdf_hdrs = safe_download_headers("summary.pdf", "application/pdf");
+    assert!(pdf_hdrs.iter().any(|(k, v)| k == "content-disposition" && v.starts_with("inline;")));
+    assert!(pdf_hdrs.iter().any(|(k, v)| k == "content-security-policy" && v.contains("frame-ancestors 'self'")));
+
+    // HTML/SVG forced attachment + strict sandbox CSP.
+    let svg_hdrs = safe_download_headers("icon.svg", "image/svg+xml");
+    assert!(svg_hdrs.iter().any(|(k, v)| k == "content-disposition" && v.starts_with("attachment;")));
+    assert!(svg_hdrs.iter().any(|(k, v)| k == "content-security-policy" && v.contains("sandbox")));
+
+    // Audio/video allow safe inline media playback with sandbox.
+    let mp4_hdrs = safe_download_headers("clip.mp4", "video/mp4");
+    assert!(mp4_hdrs.iter().any(|(k, v)| k == "content-disposition" && v.starts_with("inline;")));
+    assert!(mp4_hdrs.iter().any(|(k, v)| k == "content-security-policy" && v.contains("media-src 'self'")));
+
+    // Quoted CSV -> structured sheets table payload.
+    let csv = b"Name,Notes\n\"ARUNA, Mrs.\",\"Fracture, Left\"\n";
+    let p_csv = build_attachment_preview_json("labs.csv", "text/csv", csv.len() as i64, None, csv);
+    assert_eq!(p_csv["kind"], "sheets");
+    assert_eq!(p_csv["sheets"][0]["rows"][1][0], "ARUNA, Mrs.");
+    assert_eq!(p_csv["sheets"][0]["rows"][1][1], "Fracture, Left");
+
+    // Pretty-printed JSON preview.
+    let p_json = build_attachment_preview_json("data.json", "application/json", 12, None, br#"{"a":1,"b":2}"#);
+    assert_eq!(p_json["kind"], "text");
+    assert!(p_json["text"].as_str().unwrap().contains("\n"));
+
+    // SVG previewed safely as source text (never inline DOM).
+    let p_svg = build_attachment_preview_json("badge.svg", "image/svg+xml", 20, None, b"<svg></svg>");
+    assert_eq!(p_svg["kind"], "text");
+    assert!(p_svg["note"].as_str().unwrap().contains("security"));
+
+    // PDF / image / unsupported binary.
+    assert_eq!(build_attachment_preview_json("doc.pdf", "application/pdf", 10, None, b"%PDF-1.4")["kind"], "pdf");
+    assert_eq!(build_attachment_preview_json("pic.png", "image/png", 10, None, b"\x89PNG\r\n\x1a\n")["kind"], "image");
+    assert_eq!(build_attachment_preview_json("old.xls", "application/vnd.ms-excel", 10, None, b"bin")["kind"], "unsupported");
+}

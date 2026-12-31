@@ -927,6 +927,230 @@ fn format_pptx_as_text(deck: &Value) -> String {
     out.trim().to_string()
 }
 
+/// Lightweight RFC-4180-style CSV/TSV parser for structured table previews.
+fn parse_delimited_rows(text: &str, delim: char, max_rows: usize, max_cols: usize) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.trim_start_matches('\u{FEFF}').chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delim {
+            if row.len() < max_cols {
+                row.push(std::mem::take(&mut field));
+            } else {
+                field.clear();
+            }
+        } else if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if row.len() < max_cols {
+                row.push(std::mem::take(&mut field));
+            } else {
+                field.clear();
+            }
+            if row.iter().any(|c| !c.trim().is_empty()) {
+                rows.push(std::mem::take(&mut row));
+                if rows.len() >= max_rows {
+                    break;
+                }
+            } else {
+                row.clear();
+            }
+        } else {
+            field.push(ch);
+        }
+    }
+    if (!field.is_empty() || !row.is_empty()) && rows.len() < max_rows {
+        if row.len() < max_cols {
+            row.push(field);
+        }
+        if row.iter().any(|c| !c.trim().is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// Builds a structured JSON payload powering the full-screen preview modal for ALL file types.
+pub fn build_attachment_preview_json(
+    filename: &str,
+    mime: &str,
+    size_bytes: i64,
+    sha256: Option<&str>,
+    bytes: &[u8],
+) -> Value {
+    const MAX_PREVIEW_CHARS: usize = 100_000;
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_low = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let base = |kind: &str| {
+        json!({
+            "kind": kind,
+            "filename": filename,
+            "mime_type": mime_low,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+        })
+    };
+
+    if matches!(mime_low.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+        || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+    {
+        return base("image");
+    }
+    if ext == "svg" || mime_low == "image/svg+xml" {
+        if !bytes.contains(&0u8) {
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                let mut v = base("text");
+                v["language"] = json!("xml");
+                v["text"] = json!(truncate_chars(s.to_string(), MAX_PREVIEW_CHARS));
+                v["note"] = json!("SVG shown as source text for security.");
+                return v;
+            }
+        }
+    }
+    if mime_low.starts_with("image/") || matches!(ext.as_str(), "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif") {
+        let mut v = base("unsupported");
+        v["message"] = json!("This image format cannot be rendered directly in the browser. Download to view it locally.");
+        return v;
+    }
+    if ext == "pdf" || mime_low == "application/pdf" {
+        return base("pdf");
+    }
+    if matches!(mime_low.as_str(), "audio/mpeg" | "audio/wav" | "audio/x-wav" | "audio/ogg" | "audio/mp4" | "audio/x-m4a" | "audio/webm")
+        || matches!(ext.as_str(), "mp3" | "wav" | "m4a" | "ogg")
+    {
+        return base("audio");
+    }
+    if matches!(mime_low.as_str(), "video/mp4" | "video/webm") || matches!(ext.as_str(), "mp4" | "webm") {
+        return base("video");
+    }
+
+    match ext.as_str() {
+        "xlsx" | "xlsm" => match extract_xlsx(bytes) {
+            Ok(wb) => {
+                let mut v = base("sheets");
+                v["sheets"] = wb["sheets"].clone();
+                v["sheet_count"] = wb["sheet_count"].clone();
+                v["total_rows"] = wb["total_rows"].clone();
+                v
+            }
+            Err(e) => {
+                let mut v = base("unsupported");
+                v["message"] = json!(format!("Could not parse Excel workbook: {e}"));
+                v
+            }
+        },
+        "csv" | "tsv" => {
+            let delim = if ext == "tsv" { '\t' } else { ',' };
+            let txt = String::from_utf8_lossy(bytes);
+            let rows = parse_delimited_rows(&txt, delim, 250, 50);
+            let rc = rows.len();
+            let mut v = base("sheets");
+            v["sheet_count"] = json!(1);
+            v["total_rows"] = json!(rc);
+            v["sheets"] = json!([{ "name": filename, "row_count": rc, "rows": rows }]);
+            v
+        }
+        "docx" => match extract_docx_text(bytes) {
+            Ok(t) => {
+                let mut v = base("document");
+                v["text"] = json!(truncate_chars(t, MAX_PREVIEW_CHARS));
+                v
+            }
+            Err(e) => {
+                let mut v = base("unsupported");
+                v["message"] = json!(format!("Could not read DOCX content: {e}"));
+                v
+            }
+        },
+        "odt" | "ods" | "odp" => match extract_odf_text(bytes) {
+            Ok(t) => {
+                let mut v = base("document");
+                v["text"] = json!(truncate_chars(t, MAX_PREVIEW_CHARS));
+                v
+            }
+            Err(e) => {
+                let mut v = base("unsupported");
+                v["message"] = json!(format!("Could not read OpenDocument file: {e}"));
+                v
+            }
+        },
+        "pptx" => match extract_pptx(bytes) {
+            Ok(d) => {
+                let mut v = base("slides");
+                v["slides"] = d["slides"].clone();
+                v["slide_count"] = d["slide_count"].clone();
+                v
+            }
+            Err(e) => {
+                let mut v = base("unsupported");
+                v["message"] = json!(format!("Could not parse PPTX presentation: {e}"));
+                v
+            }
+        },
+        "json" => {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(bytes) {
+                let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_default();
+                let mut v = base("text");
+                v["language"] = json!("json");
+                v["text"] = json!(truncate_chars(pretty, MAX_PREVIEW_CHARS));
+                return v;
+            }
+            let mut v = base("text");
+            v["language"] = json!("json");
+            v["text"] = json!(truncate_chars(String::from_utf8_lossy(bytes).to_string(), MAX_PREVIEW_CHARS));
+            v
+        }
+        "xls" | "doc" | "ppt" => {
+            let mut v = base("unsupported");
+            v["message"] = json!("Legacy binary Office format (.xls/.doc/.ppt). Save as .xlsx/.docx/.pptx for full inline preview, or download the file directly.");
+            v
+        }
+        "txt" | "md" | "markdown" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
+        | "log" | "sql" | "py" | "ts" | "tsx" | "jsx" | "rs" | "java" | "c" | "cpp" | "h" | "go"
+        | "css" | "html" | "htm" | "rtf" | "tex" => {
+            if !bytes.contains(&0u8) {
+                let mut v = base("text");
+                v["language"] = json!(ext);
+                v["text"] = json!(truncate_chars(String::from_utf8_lossy(bytes).to_string(), MAX_PREVIEW_CHARS));
+                return v;
+            }
+            let mut v = base("unsupported");
+            v["message"] = json!("Binary content cannot be previewed as text. Download the file to open it.");
+            v
+        }
+        _ => {
+            if mime_low.starts_with("text/") && !bytes.contains(&0u8) {
+                let mut v = base("text");
+                v["language"] = json!("text");
+                v["text"] = json!(truncate_chars(String::from_utf8_lossy(bytes).to_string(), MAX_PREVIEW_CHARS));
+                return v;
+            }
+            let mut v = base("unsupported");
+            v["message"] = json!("Inline preview is not available for this binary format. You can download the original file below.");
+            v
+        }
+    }
+}
+
 /// Fast synchronous content extraction for uploaded AI chat attachments.
 /// Returns `(kind, optional_extracted_text)`. Images/audio/video/scanned PDFs are tagged so the
 /// agent can run vision OCR or transcription on demand without slowing down upload requests.

@@ -214,20 +214,32 @@ pub fn safe_download_headers(original_name: &str, mime_type: &str) -> Vec<(axum:
         .trim()
         .to_ascii_lowercase();
     let inline = is_safe_inline_mime(&clean_mime);
-    let disp = if inline {
+    let is_safe_media = matches!(
+        clean_mime.as_str(),
+        "audio/mpeg" | "audio/wav" | "audio/x-wav" | "audio/ogg" | "audio/mp4" | "audio/x-m4a" | "audio/webm" | "video/mp4" | "video/webm"
+    );
+    let disp = if inline || is_safe_media {
         format!("inline; filename=\"{fname}\"")
     } else {
         format!("attachment; filename=\"{fname}\"")
     };
-    let served_mime = if clean_mime.is_empty() || (!inline && clean_mime.contains("html")) || clean_mime.contains("svg") {
+    let served_mime = if clean_mime.is_empty() || (!inline && !is_safe_media && clean_mime.contains("html")) || clean_mime.contains("svg") {
         "application/octet-stream".to_string()
     } else {
         clean_mime
+    };
+    let csp = if inline {
+        "default-src 'self'; frame-ancestors 'self'; object-src 'self'; img-src 'self' data: blob:".to_string()
+    } else if is_safe_media {
+        "default-src 'none'; media-src 'self'; frame-ancestors 'self'; sandbox".to_string()
+    } else {
+        "default-src 'none'; sandbox".to_string()
     };
     vec![
         (axum::http::header::CONTENT_TYPE, served_mime),
         (axum::http::header::CONTENT_DISPOSITION, disp),
         (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        (axum::http::header::CONTENT_SECURITY_POLICY, csp),
         (axum::http::header::CACHE_CONTROL, "private, no-store".to_string()),
     ]
 }

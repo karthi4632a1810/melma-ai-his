@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     ai::{
         agent::{run_agent, AgentStreamEvent},
-        integrations::extract_attachment_content,
+        integrations::{build_attachment_preview_json, extract_attachment_content},
     },
     auth::AuthUser,
     db::{extract_client_meta, write_audit_log_ctx},
@@ -62,6 +62,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/ai/attachments", post(upload_ai_attachment))
         .route("/api/v1/ai/attachments/:id", delete(delete_ai_attachment))
         .route("/api/v1/ai/attachments/:id/download", get(download_ai_attachment))
+        .route("/api/v1/ai/attachments/:id/preview", get(preview_ai_attachment))
         .route("/api/v1/chat/completions", post(chat_completions))
         .route("/api/v1/chat/history", get(chat_history))
         .route("/api/v1/chat/history/:id", delete(delete_history))
@@ -191,6 +192,31 @@ async fn download_ai_attachment(
         }
     }
     Ok((headers, bytes).into_response())
+}
+
+async fn preview_ai_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(att_id): Path<Uuid>,
+) -> AppResult<Json<ApiEnvelope<Value>>> {
+    let row: Option<(String, String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT object_key, original_name, mime_type, size_bytes, sha256_hex FROM ai_attachments WHERE id = $1 AND user_id = $2",
+    )
+    .bind(att_id)
+    .bind(user.id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((object_key, orig_name, mime_type, size_bytes, sha)) = row else {
+        return Err(AppError::NotFound("Attachment not found.".into()));
+    };
+    let bytes = state.storage.get_object(&object_key).await?;
+    let mut payload = build_attachment_preview_json(&orig_name, &mime_type, size_bytes, sha.as_deref(), &bytes);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("id".into(), json!(att_id));
+        obj.insert("download_url".into(), json!(format!("/api/v1/ai/attachments/{att_id}/download")));
+    }
+    Ok(ApiEnvelope::ok(payload))
 }
 
 async fn delete_ai_attachment(

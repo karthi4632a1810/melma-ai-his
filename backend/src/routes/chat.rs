@@ -68,6 +68,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/conversations/:id/attachments", post(upload_attachment))
         .route("/api/v1/attachments/:id/url", get(get_attachment_url))
         .route("/api/v1/attachments/:id/download", get(download_attachment))
+        .route("/api/v1/attachments/:id/preview", get(preview_attachment))
         .route("/ws", get(ws_handler))
 }
 
@@ -478,6 +479,37 @@ async fn download_attachment(
         }
     }
     Ok((headers, bytes).into_response())
+}
+
+async fn preview_attachment(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(att_id): Path<Uuid>,
+) -> AppResult<Json<ApiEnvelope<Value>>> {
+    let row: Option<(Uuid, String, String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT conversation_id, object_key, original_name, mime_type, size_bytes, sha256_hex FROM message_attachments WHERE id = $1",
+    )
+    .bind(att_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((conv_id, object_key, orig_name, mime_type, size_bytes, sha)) = row else {
+        return Err(AppError::NotFound("Attachment not found.".into()));
+    };
+    ensure_member(&state.db, conv_id, user.id).await?;
+    let bytes = state.storage.get_object(&object_key).await?;
+    let mut payload = crate::ai::integrations::build_attachment_preview_json(
+        &orig_name,
+        &mime_type,
+        size_bytes,
+        sha.as_deref(),
+        &bytes,
+    );
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("id".into(), json!(att_id));
+        obj.insert("download_url".into(), json!(format!("/api/v1/attachments/{att_id}/download")));
+    }
+    Ok(ApiEnvelope::ok(payload))
 }
 
 async fn ws_handler(

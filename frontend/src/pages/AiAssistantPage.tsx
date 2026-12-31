@@ -32,6 +32,7 @@ import {
   isPreviewableImage,
   type ChatAttachmentItem,
 } from "../components/AttachmentChip";
+import { FilePreviewModal } from "../components/FilePreviewModal";
 import { ChatTurnRail } from "../components/ChatTurnRail";
 import { Badge } from "../components/ui/primitives";
 import { cn } from "../lib/utils";
@@ -232,6 +233,7 @@ export function AiAssistantPage() {
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [highlightTurnId, setHighlightTurnId] = useState<string | null>(null);
   const [pendingFiles, setPendingFiles] = useState<PendingUpload[]>([]);
+  const [pendingPreviewIdx, setPendingPreviewIdx] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -1092,7 +1094,7 @@ export function AiAssistantPage() {
             <div className="composer-glass mx-auto max-w-3xl rounded-[26px] p-2 sm:p-2.5">
               {pendingFiles.length > 0 && (
                 <div className="mb-2 flex flex-wrap gap-2 px-1 pt-0.5">
-                  {pendingFiles.map((pf) => (
+                  {pendingFiles.map((pf, idx) => (
                     <PendingAttachmentChip
                       key={pf.tempId}
                       name={pf.name}
@@ -1101,9 +1103,30 @@ export function AiAssistantPage() {
                       previewUrl={pf.previewUrl}
                       uploading={pf.uploading}
                       error={pf.error}
-                      onRemove={() => void removePendingFile(pf.tempId)}
+                      onPreview={
+                        pf.meta || pf.previewUrl
+                          ? () => setPendingPreviewIdx(idx)
+                          : undefined
+                      }
+                      onRemove={() => {
+                        setPendingPreviewIdx(null);
+                        void removePendingFile(pf.tempId);
+                      }}
                     />
                   ))}
+                  <FilePreviewModal
+                    items={pendingFiles.map((pf) => ({
+                      id: pf.meta?.id || pf.tempId,
+                      original_name: pf.name,
+                      mime_type: pf.mime,
+                      size_bytes: pf.size,
+                      download_url: pf.meta?.download_url || pf.previewUrl || "",
+                      is_image: pf.meta?.is_image ?? isPreviewableImage(pf.mime, pf.name),
+                    }))}
+                    index={pendingPreviewIdx}
+                    onIndexChange={(next) => setPendingPreviewIdx(next)}
+                    onClose={() => setPendingPreviewIdx(null)}
+                  />
                 </div>
               )}
               <div className="flex items-end gap-2">

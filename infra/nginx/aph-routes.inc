@@ -29,6 +29,28 @@ location ~ ^/api/v1/reports/[^/]+/preview$ {
     add_header Cache-Control "no-store" always;
 }
 
+# Same-origin preview/download endpoint for authenticated AI & staff chat attachments.
+# Overrides server-level X-Frame-Options: DENY so inline PDF/image previews render in the
+# full-screen modal; backend enforces strict CSP (frame-ancestors 'self' for safe inline types,
+# Content-Disposition: attachment + sandbox for all non-inline/executable/HTML/SVG files).
+location ~ ^/api/v1/(ai/)?attachments/[^/]+/download$ {
+    limit_req zone=api_limit burst=40 nodelay;
+    proxy_pass http://backend_api;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header Content-Security-Policy;
+    add_header Strict-Transport-Security $hsts_header always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Cache-Control "private, no-store" always;
+}
+
 # REST & SSE API
 location /api/ {
     limit_req zone=api_limit burst=40 nodelay;

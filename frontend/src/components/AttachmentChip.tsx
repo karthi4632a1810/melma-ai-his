@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   Download,
+  Eye,
   File,
   FileArchive,
   FileAudio,
@@ -14,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../lib/utils";
+import { FilePreviewModal } from "./FilePreviewModal";
 
 export interface ChatAttachmentItem {
   id: string;
@@ -81,6 +83,7 @@ export function PendingAttachmentChip({
   uploading,
   error,
   onRemove,
+  onPreview,
 }: {
   name: string;
   mime: string;
@@ -89,15 +92,20 @@ export function PendingAttachmentChip({
   uploading?: boolean;
   error?: string;
   onRemove: () => void;
+  onPreview?: () => void;
 }) {
   const { Icon, label, tone } = fileBadge(name, mime);
   return (
     <div
+      onClick={() => {
+        if (!error && onPreview) onPreview();
+      }}
       className={cn(
         "glass-chip group relative flex max-w-[230px] items-center gap-2 rounded-[14px] border px-2 py-1.5 text-left transition-all",
-        error ? "border-red-400/50 bg-red-500/10" : "border-line/70"
+        error ? "border-red-400/50 bg-red-500/10" : "border-line/70",
+        !error && onPreview && "cursor-pointer hover:border-accent/50"
       )}
-      title={error || name}
+      title={error || (onPreview ? `Click to preview ${name}` : name)}
     >
       {previewUrl ? (
         <img
@@ -118,7 +126,10 @@ export function PendingAttachmentChip({
       </div>
       <button
         type="button"
-        onClick={onRemove}
+        onClick={(e) => {
+          e.stopPropagation();
+          onRemove();
+        }}
         aria-label={`Remove ${name}`}
         className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-surface/80 text-subtle transition-colors hover:bg-red-500/15 hover:text-red-500"
       >
@@ -135,13 +146,13 @@ export function MessageAttachmentList({
   items: ChatAttachmentItem[];
   align?: "start" | "end";
 }) {
-  const [lightboxUrl, setLightboxUrl] = useState<{ url: string; name: string } | null>(null);
+  const [previewIdx, setPreviewIdx] = useState<number | null>(null);
   if (!items || items.length === 0) return null;
 
   return (
     <>
       <div className={cn("flex flex-wrap gap-2", align === "end" ? "justify-end" : "justify-start")}>
-        {items.map((item) => {
+        {items.map((item, idx) => {
           const isImg = item.is_image ?? isPreviewableImage(item.mime_type, item.original_name);
           const { Icon, label, tone } = fileBadge(item.original_name, item.mime_type);
           const dlHref = `${item.download_url}${item.download_url.includes("?") ? "&" : "?"}download=1`;
@@ -154,21 +165,27 @@ export function MessageAttachmentList({
               >
                 <button
                   type="button"
-                  onClick={() => setLightboxUrl({ url: item.download_url, name: item.original_name })}
+                  onClick={() => setPreviewIdx(idx)}
                   className="block focus:outline-none"
-                  title={`Preview ${item.original_name}`}
+                  title={`Open full-screen preview: ${item.original_name}`}
                 >
                   <img
                     src={item.download_url}
                     alt={item.original_name}
                     loading="lazy"
-                    className="max-h-44 max-w-[220px] object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                    className="max-h-44 max-w-[220px] object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                   />
+                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover:bg-black/25">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100">
+                      <Eye className="h-4 w-4" />
+                    </span>
+                  </span>
                 </button>
                 <a
                   href={dlHref}
                   download={item.original_name}
-                  className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/65 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-sm transition-opacity hover:bg-black/80 sm:opacity-0 sm:group-hover:opacity-100"
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-1.5 right-1.5 flex items-center gap-1 rounded-full bg-black/65 px-2 py-1 text-[10px] font-medium text-white backdrop-blur-sm transition-opacity hover:bg-black/85 sm:opacity-0 sm:group-hover:opacity-100"
                   title={`Download ${item.original_name}`}
                 >
                   <Download className="h-3 w-3" />
@@ -179,12 +196,19 @@ export function MessageAttachmentList({
           }
 
           return (
-            <a
+            <div
               key={item.id}
-              href={dlHref}
-              download={item.original_name}
-              className="glass-chip group flex max-w-[260px] items-center gap-2.5 rounded-[16px] border border-line/70 px-3 py-2 text-left transition-all hover:border-accent/50"
-              title={`Download ${item.original_name}`}
+              onClick={() => setPreviewIdx(idx)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setPreviewIdx(idx);
+                }
+              }}
+              className="glass-chip group flex max-w-[280px] cursor-pointer items-center gap-2.5 rounded-[16px] border border-line/70 px-3 py-2 text-left transition-all hover:border-accent/60 hover:shadow-md"
+              title={`Click to preview ${item.original_name}`}
             >
               <span className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]", tone)}>
                 <Icon className="h-4 w-4" />
@@ -193,53 +217,32 @@ export function MessageAttachmentList({
                 <div className="truncate text-[12px] font-semibold text-ink group-hover:text-accent">
                   {item.original_name}
                 </div>
-                <div className="mt-0.5 text-[10px] text-subtle">
-                  {label} · {formatFileSize(item.size_bytes)}
+                <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-subtle">
+                  <span>{label} · {formatFileSize(item.size_bytes)}</span>
+                  <span className="font-semibold text-accent opacity-80 group-hover:opacity-100">· Preview</span>
                 </div>
               </div>
-              <Download className="h-3.5 w-3.5 shrink-0 text-subtle transition-colors group-hover:text-accent" />
-            </a>
+              <a
+                href={dlHref}
+                download={item.original_name}
+                onClick={(e) => e.stopPropagation()}
+                aria-label={`Download ${item.original_name}`}
+                title={`Download ${item.original_name}`}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-subtle transition-colors hover:bg-accent-soft hover:text-accent"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </a>
+            </div>
           );
         })}
       </div>
 
-      {lightboxUrl && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setLightboxUrl(null)}
-        >
-          <div className="relative max-h-[90vh] max-w-[92vw]" onClick={(e) => e.stopPropagation()}>
-            <img
-              src={lightboxUrl.url}
-              alt={lightboxUrl.name}
-              className="max-h-[84vh] max-w-[90vw] rounded-[16px] object-contain shadow-2xl"
-            />
-            <div className="mt-2 flex items-center justify-between gap-3 text-xs text-white/90">
-              <span className="truncate">{lightboxUrl.name}</span>
-              <div className="flex shrink-0 items-center gap-2">
-                <a
-                  href={`${lightboxUrl.url}${lightboxUrl.url.includes("?") ? "&" : "?"}download=1`}
-                  download={lightboxUrl.name}
-                  className="inline-flex items-center gap-1 rounded-full bg-white/15 px-3 py-1 font-medium hover:bg-white/25"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Download
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setLightboxUrl(null)}
-                  className="inline-flex items-center gap-1 rounded-full bg-white/15 px-3 py-1 font-medium hover:bg-white/25"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  Close
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <FilePreviewModal
+        items={items}
+        index={previewIdx}
+        onIndexChange={(next) => setPreviewIdx(next)}
+        onClose={() => setPreviewIdx(null)}
+      />
     </>
   );
 }
