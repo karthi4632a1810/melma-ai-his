@@ -42,7 +42,6 @@ location ~ ^/api/v1/(ai/)?attachments/[^/]+/download$ {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_hide_header X-Frame-Options;
-    proxy_hide_header Content-Security-Policy;
     add_header Strict-Transport-Security $hsts_header always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
