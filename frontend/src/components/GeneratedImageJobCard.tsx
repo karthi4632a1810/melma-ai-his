@@ -244,7 +244,7 @@ export const GeneratedImageJobCard: React.FC<{
         </div>
       )}
 
-      {job.progress_message && job.status !== "completed" && (
+      {job.progress_message && job.status !== "completed" && job.status !== "failed" && (
         <p className="mb-2 text-xs text-muted">{job.progress_message}</p>
       )}
 

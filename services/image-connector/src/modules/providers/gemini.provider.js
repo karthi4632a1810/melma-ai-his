@@ -10,6 +10,7 @@ export class GeminiImageProvider extends BaseImageProvider {
       experimental: false,
       requiresUserAction: false,
     });
+    this.modelCache = { checkedAt: 0, ok: false, message: "" };
   }
 
   isEnabled() {
@@ -39,14 +40,42 @@ export class GeminiImageProvider extends BaseImageProvider {
         message: "Missing GEMINI_API_KEY.",
       };
     }
+    // Cache model existence check for 5 minutes so health polling doesn't spam Google APIs.
+    const now = Date.now();
+    if (now - this.modelCache.checkedAt > 5 * 60_000) {
+      try {
+        const base = config.geminiImageBaseUrl.replace(/\/+$/, "");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(
+          `${base}/models/${encodeURIComponent(config.geminiImageModel)}?key=${encodeURIComponent(config.geminiApiKey)}`,
+          { method: "GET", signal: controller.signal }
+        ).finally(() => clearTimeout(timer));
+        if (res.ok) {
+          this.modelCache = {
+            checkedAt: now,
+            ok: true,
+            message: `Configured (model: ${config.geminiImageModel}; paid/billed quota required for image generation).`,
+          };
+        } else {
+          this.modelCache = {
+            checkedAt: now,
+            ok: false,
+            message: `Model '${config.geminiImageModel}' unavailable (HTTP ${res.status}). Update GEMINI_IMAGE_MODEL.`,
+          };
+        }
+      } catch (err) {
+        this.modelCache = { checkedAt: now, ok: false, message: `Unreachable: ${err.message}` };
+      }
+    }
     return {
       provider_id: this.id,
       display_name: this.displayName,
       enabled: true,
       experimental: false,
       requires_user_action: false,
-      status: "healthy",
-      message: `Configured (model: ${config.geminiImageModel}).`,
+      status: this.modelCache.ok ? "healthy" : "degraded",
+      message: this.modelCache.message,
     };
   }
 
@@ -77,11 +106,13 @@ export class GeminiImageProvider extends BaseImageProvider {
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");
         const authFail = res.status === 401 || res.status === 403;
-        throw providerError(
-          `Gemini API HTTP ${res.status}: ${errBody.slice(0, 220)}`,
-          authFail ? "AUTH_ERROR" : "UPSTREAM_ERROR",
-          res.status === 429 || res.status >= 500
-        );
+        const quotaFail = res.status === 429 && /quota|billing|exceeded/i.test(errBody);
+        const notFound = res.status === 404;
+        const code = authFail ? "AUTH_ERROR" : quotaFail ? "QUOTA_EXHAUSTED" : notFound ? "MODEL_NOT_FOUND" : "UPSTREAM_ERROR";
+        const msg = quotaFail
+          ? `Gemini image quota exceeded for '${model}'. Enable billing in Google AI Studio or use Pollinations / Cloudflare.`
+          : `Gemini API HTTP ${res.status}: ${errBody.slice(0, 220)}`;
+        throw providerError(msg, code, !authFail && !quotaFail && !notFound && (res.status === 429 || res.status >= 500));
       }
       const json = await res.json();
       const parts = json?.candidates?.[0]?.content?.parts || [];

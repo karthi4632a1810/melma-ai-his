@@ -98,9 +98,9 @@ export async function selectProvider(requested) {
     }
     return p;
   }
-  // Auto-selection prefers enabled non-experimental API providers first.
-  if (gemini.isEnabled()) return gemini;
+  // Auto-selection prefers Pollinations first (works free without billing), then Gemini API, then experimental Flow.
   if (pollinations.isEnabled()) return pollinations;
+  if (gemini.isEnabled()) return gemini;
   if (flow.isEnabled()) return flow;
   throw providerError("No image generation providers are currently enabled.", "NO_PROVIDER", false);
 }

@@ -58,7 +58,7 @@ export const config = {
   geminiEnabled: envBool("GEMINI_IMAGE_ENABLED", true),
   geminiApiKey: envStr("GEMINI_API_KEY", ""),
   geminiImageBaseUrl: envStr("GEMINI_IMAGE_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
-  geminiImageModel: envStr("GEMINI_IMAGE_MODEL", "gemini-2.0-flash-exp-image-generation"),
+  geminiImageModel: envStr("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"),
 
   // Experimental Google Flow browser worker
   flowEnabled: envBool("FLOW_EXPERIMENTAL_ENABLED", false),

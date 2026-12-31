@@ -250,7 +250,7 @@ services:
       GEMINI_IMAGE_ENABLED: ${GEMINI_IMAGE_ENABLED:-true}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_IMAGE_BASE_URL: ${GEMINI_IMAGE_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
-      GEMINI_IMAGE_MODEL: ${GEMINI_IMAGE_MODEL:-gemini-2.0-flash-exp-image-generation}
+      GEMINI_IMAGE_MODEL: ${GEMINI_IMAGE_MODEL:-gemini-2.5-flash-image}
       FLOW_EXPERIMENTAL_ENABLED: ${FLOW_EXPERIMENTAL_ENABLED:-false}
       FLOW_URL: ${FLOW_URL:-https://labs.google/fx/tools/flow}
       FLOW_BROWSER_WORKER_URL: http://flow-browser-worker:8096
