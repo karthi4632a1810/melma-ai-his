@@ -816,10 +816,15 @@ fn test_attachment_preview_payloads_and_csp_headers() {
     assert_eq!(build_attachment_preview_json("pic.png", "image/png", 10, None, b"\x89PNG\r\n\x1a\n")["kind"], "image");
     assert_eq!(build_attachment_preview_json("old.xls", "application/vnd.ms-excel", 10, None, b"bin")["kind"], "unsupported");
 
-    // Exact phrase from user screenshot must expose both export_data (PNG card) and image_generate.
+    // Exact phrase from user screenshot must expose export_data (exact local PNG card)
+    // and withhold Cloudflare image_generate so patient PHI is never sent to a diffusion model.
     let img_tools = select_openai_tools_for_query("ok now generate the this patient detil only in image", &Default::default());
     assert!(img_tools.iter().any(|v| v["function"]["name"] == "export_data"), "export_data missing");
-    assert!(img_tools.iter().any(|v| v["function"]["name"] == "image_generate"), "image_generate missing");
+    assert!(!img_tools.iter().any(|v| v["function"]["name"] == "image_generate"), "image_generate must not run on patient data");
+
+    // Creative image requests MUST still expose Cloudflare image_generate.
+    let creative_tools = select_openai_tools_for_query("generate an image of a calm modern lobby in daylight", &Default::default());
+    assert!(creative_tools.iter().any(|v| v["function"]["name"] == "image_generate"), "image_generate missing for creative prompt");
     assert_eq!(crate::export::normalize_format("image").unwrap().0, "png");
     assert_eq!(crate::export::normalize_format("png").unwrap().2, "image/png");
 }

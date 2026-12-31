@@ -402,7 +402,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
         // ─── L/M/N/O/R/S External Integrations (live handlers; optional credentials via env) ──
         t("web_search", "web", "web_search", "Search public web sources (DuckDuckGo). Never include patient identifiers in the query.", json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"Max results (default 8, max 15)"}},"required":["query"]}), ALL, false),
         t("web_fetch", "web", "web_fetch", "Fetch and extract visible text from a public webpage. Blocks private/local/metadata hosts; optional WEB_FETCH_ALLOWLIST.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}), ALL, false),
-        t("image_generate", "image", "image_generate", "Generate an image via Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) or OpenAI-compatible image endpoint (IMAGE_GEN_BASE_URL + IMAGE_GEN_API_KEY).", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Detailed image prompt"},"size":{"type":"string","description":"e.g. 1024x1024 or 512x512 (flux-1-schnell outputs 1024x1024)"}},"required":["prompt"]}), ALL, false),
+        t("image_generate", "image", "image_generate", "Generate CREATIVE/ILLUSTRATIVE images only via Cloudflare Workers AI (posters, artwork, scenes, logos). NEVER use for patient details, lab reports, discharge summaries, or hospital tables — use export_data with format='png' instead.", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Detailed creative image prompt (no patient PHI)"},"size":{"type":"string","description":"e.g. 1024x1024 (flux-1-schnell outputs 1024x1024)"}},"required":["prompt"]}), ALL, false),
         t("image_ocr", "image", "image_ocr", "OCR text extraction from uploaded images using the configured vision AI provider.", file_input_schema(json!({})), ALL, true),
         t("speech_to_text", "audio", "speech_to_text", "Transcribe audio recordings via Sarvam AI (SARVAM_API_URL/SARVAM_API_KEY) or Whisper on the configured provider.", file_input_schema(json!({"audio_base64":{"type":"string"},"language":{"type":"string","description":"Optional ISO language code e.g. ta-IN"},"model":{"type":"string"}})), CLINICAL, true),
         t("text_to_speech", "audio", "text_to_speech", "Convert text replies to spoken WAV audio via Sarvam AI (SARVAM_API_URL / SARVAM_API_KEY).", json!({"type":"object","properties":{"text":{"type":"string"},"language_code":{"type":"string","description":"e.g. ta-IN or en-IN (default en-IN)"},"speaker":{"type":"string","description":"e.g. anushka"},"pace":{"type":"number"}},"required":["text"]}), ALL, false),
@@ -630,9 +630,20 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
     if is_docs_ext {
         chosen.extend(["read_xlsx", "read_pptx", "read_scanned_pdf", "image_ocr", "speech_to_text", "video_transcribe", "text_to_speech"]);
     }
+    let is_data_image_request = is_image_gen
+        && (is_patient
+            || is_lab
+            || is_discharge
+            || is_billing
+            || is_pharmacy
+            || is_radiology
+            || is_hrms
+            || contains_any(&low, &["this patient", "patient det", "record", "table", "report", "summary", "census", "detail", "detil", "invoice", "bill", "uhid", "ip0", "stock"]));
     if is_image_gen {
         chosen.insert(0, "export_data");
-        chosen.insert(1, "image_generate");
+        if !is_data_image_request {
+            chosen.insert(1, "image_generate");
+        }
     }
     if is_web {
         chosen.extend(["web_search", "web_fetch"]);
