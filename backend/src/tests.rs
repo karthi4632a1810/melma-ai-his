@@ -828,3 +828,40 @@ fn test_attachment_preview_payloads_and_csp_headers() {
     assert_eq!(crate::export::normalize_format("image").unwrap().0, "png");
     assert_eq!(crate::export::normalize_format("png").unwrap().2, "image/png");
 }
+
+#[test]
+fn test_ensure_original_transcript_block() {
+    use crate::ai::agent::ensure_original_transcript_block;
+
+    let tamil_clip = "Presenta Anterior grade 1 FHR 152. சர்விக்கல் 3.6 சென்டிமீட்டர் ஓகேவா வந்து சொல்லுங்க. Single live intra you trans just station 23 to 24 weeks.";
+    let summary = "This is an obstetrics ultrasound report describing a 23–24 week gestation.";
+    let out = ensure_original_transcript_block(
+        summary,
+        &[("combined-2-clips.mp3".to_string(), tamil_clip.to_string())],
+    );
+    assert!(out.starts_with("### Original Transcription\n\n**`combined-2-clips.mp3`**\n> Presenta Anterior grade 1 FHR 152."));
+    assert!(out.contains("சர்விக்கல் 3.6 சென்டிமீட்டர்"));
+    assert!(out.contains("\n\n---\n\n### Summary\nThis is an obstetrics ultrasound report"));
+
+    // Do not duplicate when the verbatim transcript is already present in the LLM response.
+    let already_quoted = format!("Original:\n{tamil_clip}\n\nSummary:\nAll good.");
+    assert_eq!(
+        ensure_original_transcript_block(
+            &already_quoted,
+            &[("combined-2-clips.mp3".to_string(), tamil_clip.to_string())],
+        ),
+        already_quoted
+    );
+
+    // Do not stack headings when the LLM reply already starts with a heading/bold title.
+    let headed = "**Translation**\nFetal heart rate 152 bpm.";
+    let headed_out = ensure_original_transcript_block(
+        headed,
+        &[("clip.mp3".to_string(), "FHR 152".to_string())],
+    );
+    assert!(headed_out.contains("---\n\n**Translation**"));
+    assert!(!headed_out.contains("### Summary"));
+
+    // No-op when there are no audio attachments.
+    assert_eq!(ensure_original_transcript_block("plain reply", &[]), "plain reply");
+}

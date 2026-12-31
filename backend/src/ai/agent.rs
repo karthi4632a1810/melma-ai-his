@@ -163,6 +163,7 @@ pub async fn run_agent(
     let mut attached_meta: Vec<Value> = Vec::new();
     let mut attached_prompt_parts: Vec<String> = Vec::new();
     let mut attached_ids_loaded: Vec<Uuid> = Vec::new();
+    let mut audio_transcripts: Vec<(String, String)> = Vec::new();
     let mut detected_notes: Vec<String> = Vec::new();
     let mut attached_differs_from_prev = false;
     let mut total_extracted_budget = 24_000usize;
@@ -339,6 +340,9 @@ pub async fn run_agent(
                 block.push_str(&format!("\n  Detected identifiers: {}", id_tags.join(", ")));
             }
             if let Some(txt) = text_opt.filter(|s| !s.trim().is_empty()) {
+                if kind == "audio" {
+                    audio_transcripts.push((orig_name.clone(), txt.trim().to_string()));
+                }
                 if total_extracted_budget > 0 {
                     let take = txt.chars().count().min(total_extracted_budget);
                     let snippet: String = txt.chars().take(take).collect();
@@ -439,8 +443,11 @@ pub async fn run_agent(
                 att_rules.push_str(&format!("  - {note}\n"));
             }
             att_rules.push_str("- Always pass the UHID or IP number from the CURRENT turn's attached file explicitly to lookup tools (`find_patient`, `patient_details`, `get_lab_report`, `get_discharge_summary`). When switching from an earlier patient, briefly state the switch clearly (e.g. \"Switching to <New Patient> from your uploaded file\").\n");
-        } else {
+        } else if audio_transcripts.is_empty() {
             att_rules.push_str("- If the attached file could NOT be read (no extracted text and OCR unavailable), DO NOT fall back to the earlier patient! Tell the user clearly that the file could not be parsed and ask them to confirm the patient's UHID or IP number.\n");
+        }
+        if !audio_transcripts.is_empty() {
+            att_rules.push_str("- Audio transcript attached in THIS turn: the app automatically displays the exact verbatim `### Original Transcription` block above your reply. Do NOT refuse with \"I'm unable to interpret medical records\" — summarizing, translating, or cleaning up the user's own dictation is documentation support, NOT diagnosing a patient. Write a clear, structured summary (and translate Tamil phrases into English) preserving all spoken measurements/terms faithfully, gently noting obvious ASR phonetic spellings in brackets (e.g., `Presenta -> Placenta`) without inventing new findings.\n");
         }
         system_prompt.push_str(&att_rules);
     } else if let Some(ref ctx) = active_ctx {
@@ -749,6 +756,7 @@ pub async fn run_agent(
     }
     final_content = sanitize_user_facing_text(&final_content);
 
+    final_content = ensure_original_transcript_block(&final_content, &audio_transcripts);
     let latency_ms = start.elapsed().as_millis() as i32;
     let cards_val = Value::Array(structured_cards.clone());
 
@@ -890,5 +898,70 @@ pub(crate) fn sanitize_user_facing_text(content: &str) -> String {
         "I checked the hospital records, but I could not prepare a summary. Please ask again with the patient name/UHID or the specific detail you need.".to_string()
     } else {
         out
+    }
+}
+
+/// Deterministically prepend the verbatim audio transcript(s) whenever an audio attachment was
+/// processed in the current turn and the model omitted or summarized away the raw transcript.
+pub(crate) fn ensure_original_transcript_block(
+    content: &str,
+    audio_transcripts: &[(String, String)],
+) -> String {
+    if audio_transcripts.is_empty() {
+        return content.to_string();
+    }
+    let norm = |s: &str| -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let content_norm = norm(content);
+    let missing: Vec<&(String, String)> = audio_transcripts
+        .iter()
+        .filter(|(_, transcript)| {
+            let t_norm = norm(transcript);
+            if t_norm.is_empty() {
+                return false;
+            }
+            let total_chars = t_norm.chars().count();
+            if total_chars <= 80 {
+                !content_norm.contains(&t_norm)
+            } else {
+                let head: String = t_norm.chars().take(40).collect();
+                let tail: String = t_norm.chars().skip(total_chars - 40).collect();
+                !(content_norm.contains(&head) && content_norm.contains(&tail))
+            }
+        })
+        .collect();
+
+    if missing.is_empty() {
+        return content.to_string();
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    for (name, transcript) in missing {
+        let quoted = transcript
+            .lines()
+            .map(|l| {
+                if l.trim().is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {l}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("**`{name}`**\n{quoted}"));
+    }
+
+    let trimmed = content.trim();
+    let header_block = format!("### Original Transcription\n\n{}", sections.join("\n\n"));
+    if trimmed.is_empty() {
+        header_block
+    } else if trimmed.starts_with('#') || trimmed.starts_with("**") {
+        format!("{header_block}\n\n---\n\n{trimmed}")
+    } else {
+        format!("{header_block}\n\n---\n\n### Summary\n{trimmed}")
     }
 }
