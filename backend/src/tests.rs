@@ -815,4 +815,11 @@ fn test_attachment_preview_payloads_and_csp_headers() {
     assert_eq!(build_attachment_preview_json("doc.pdf", "application/pdf", 10, None, b"%PDF-1.4")["kind"], "pdf");
     assert_eq!(build_attachment_preview_json("pic.png", "image/png", 10, None, b"\x89PNG\r\n\x1a\n")["kind"], "image");
     assert_eq!(build_attachment_preview_json("old.xls", "application/vnd.ms-excel", 10, None, b"bin")["kind"], "unsupported");
+
+    // Exact phrase from user screenshot must expose both export_data (PNG card) and image_generate.
+    let img_tools = select_openai_tools_for_query("ok now generate the this patient detil only in image", &Default::default());
+    assert!(img_tools.iter().any(|v| v["function"]["name"] == "export_data"), "export_data missing");
+    assert!(img_tools.iter().any(|v| v["function"]["name"] == "image_generate"), "image_generate missing");
+    assert_eq!(crate::export::normalize_format("image").unwrap().0, "png");
+    assert_eq!(crate::export::normalize_format("png").unwrap().2, "image/png");
 }

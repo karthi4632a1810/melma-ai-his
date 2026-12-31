@@ -84,8 +84,9 @@ pub fn normalize_format(raw: &str) -> AppResult<(&'static str, &'static str, &'s
         "json" => Ok(("json", "json", "application/json; charset=utf-8")),
         "txt" | "text" | "plain" | "plaintext" => Ok(("txt", "txt", "text/plain; charset=utf-8")),
         "xml" => Ok(("xml", "xml", "application/xml; charset=utf-8")),
+        "png" | "image" | "img" | "jpg" | "jpeg" => Ok(("png", "png", "image/png")),
         other => Err(AppError::Validation(format!(
-            "Unsupported export format '{other}'. Supported formats: pdf, xlsx (excel), docx (word/docs), csv, json, txt, xml."
+            "Unsupported export format '{other}'. Supported formats: pdf, png (image), xlsx (excel), docx (word/docs), csv, json, txt, xml."
         ))),
     }
 }
@@ -563,6 +564,10 @@ pub fn render_export(
         "xlsx" => build_xlsx(title, &generated_ist, &headers, &rows)?,
         "docx" => build_docx(title, &generated_ist, &headers, &rows, answers_text)?,
         "pdf" => build_pdf(title, &generated_ist, &headers, &rows, answers_text),
+        "png" => {
+            let pdf = build_pdf(title, &generated_ist, &headers, &rows, answers_text);
+            pdf_bytes_to_png(&pdf)?
+        }
         _ => unreachable!(),
     };
 
@@ -576,6 +581,48 @@ pub fn render_export(
         json_rows,
         bytes,
     })
+}
+
+/// Renders page 1 of a generated PDF into a crisp 180-DPI PNG via `pdftoppm` (poppler-utils)
+/// so patient details, lab tables, and reports can be shared as exact, readable images
+/// without sending PHI to external image-generation clouds or garbling digits.
+pub fn pdf_bytes_to_png(pdf_bytes: &[u8]) -> AppResult<Vec<u8>> {
+    let tmp_dir = std::env::temp_dir().join(format!("aph_exp_png_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| AppError::Internal(format!("Could not create temp dir for PNG export: {e}")))?;
+    let pdf_path = tmp_dir.join("in.pdf");
+    let out_prefix = tmp_dir.join("out");
+    let out_png = tmp_dir.join("out.png");
+
+    let res = (|| -> AppResult<Vec<u8>> {
+        std::fs::write(&pdf_path, pdf_bytes)
+            .map_err(|e| AppError::Internal(format!("Could not write temp PDF: {e}")))?;
+        let status = std::process::Command::new("pdftoppm")
+            .args([
+                "-png",
+                "-r",
+                "180",
+                "-f",
+                "1",
+                "-l",
+                "1",
+                "-singlefile",
+                pdf_path.to_str().unwrap_or(""),
+                out_prefix.to_str().unwrap_or(""),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| AppError::Internal(format!("pdftoppm not available for PNG rendering: {e}")))?;
+        if !status.success() {
+            return Err(AppError::Internal("pdftoppm failed rendering PDF to PNG.".into()));
+        }
+        std::fs::read(&out_png)
+            .map_err(|e| AppError::Internal(format!("Could not read rendered PNG: {e}")))
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    res
 }
 
 /// Fetches numbered result cards (`#1`, `#2`, ...) from a conversation's stored AI messages.

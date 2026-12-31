@@ -1899,9 +1899,58 @@ pub async fn execute_tool_with_state(
                 Ok(r) => r,
                 Err(e) => return err_out(tool_name, "EXPORT_FAILED", &e.to_string()),
             };
+            // When exporting as PNG image, also store in ai_attachments so it renders inline
+            // with full-screen zoom/rotate/download preview (and zero external cloud PHI exposure).
+            let png_bytes_opt = if rendered.format == "png" {
+                Some((rendered.filename.clone(), rendered.bytes.clone()))
+            } else {
+                None
+            };
             match crate::export::store_export_file(&state.db, &state.storage, user.id, Some(conversation_id), rendered, global_df.map(String::from), contains_phi).await {
                 Ok(meta) => {
                     let meta_val = serde_json::to_value(&meta).unwrap_or(Value::Null);
+                    let mut ui_card = json!({ "type": "export_file", "title": meta.filename, "data": meta_val });
+                    let mut note = "A downloadable file card is now displayed on screen.".to_string();
+                    if let Some((png_name, png_bytes)) = png_bytes_opt {
+                        state.storage.ensure_bucket().await;
+                        let obj_key = format!("ai/{conversation_id}/{}-{png_name}", uuid::Uuid::new_v4());
+                        if let Ok(sha) = state.storage.put_object(&obj_key, &png_bytes, "image/png").await {
+                            if let Ok((att_id,)) = sqlx::query_as::<_, (uuid::Uuid,)>(
+                                r#"
+                                INSERT INTO ai_attachments
+                                  (conversation_id, user_id, object_key, original_name, mime_type, size_bytes, sha256_hex, extracted_kind)
+                                VALUES ($1, $2, $3, $4, 'image/png', $5, $6, 'image')
+                                RETURNING id
+                                "#,
+                            )
+                            .bind(conversation_id)
+                            .bind(user.id)
+                            .bind(&obj_key)
+                            .bind(&png_name)
+                            .bind(png_bytes.len() as i64)
+                            .bind(&sha)
+                            .fetch_one(&state.db)
+                            .await
+                            {
+                                note = "An exact, readable PNG image card is now displayed on screen (click to view full-screen or download). No patient data was sent to external image clouds.".to_string();
+                                ui_card = json!({
+                                    "type": "generated_image",
+                                    "data": {
+                                        "id": att_id,
+                                        "original_name": png_name,
+                                        "mime_type": "image/png",
+                                        "size_bytes": png_bytes.len(),
+                                        "download_url": format!("/api/v1/ai/attachments/{att_id}/download"),
+                                        "is_image": true,
+                                        "prompt": format!("Exact data render: {title}"),
+                                        "provider": "local-renderer",
+                                        "model": "pdftoppm-180dpi",
+                                        "size": "PNG"
+                                    }
+                                });
+                            }
+                        }
+                    }
                     ok_out(
                         tool_name,
                         json!({

@@ -506,7 +506,7 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
     ]) || (low.contains("role") && !contains_any(&low, &["cholesterol", "control"]))
        || (low.contains("shift") && !contains_any(&low, &["discharge"]))
        || (low.contains("leave") && contains_any(&low, &["hr", "emp", "staff", "doctor", "nurse", "cl ", "sl ", "balance", "approved", "applied"]));
-    let is_export = contains_any(&low, &["export", "download", "pdf", "excel", "xlsx", "word", "docx", "docs", "doc ", "csv", "json", "xml", "txt", "plain text", "text file", "custom", "format", "rename column", "only column", "two digit", "2 digit", "yy"]);
+    let is_export = contains_any(&low, &["export", "download", "pdf", "png", "excel", "xlsx", "word", "docx", "docs", "doc ", "csv", "json", "xml", "txt", "plain text", "text file", "custom", "format", "rename column", "only column", "two digit", "2 digit", "yy", "in image", "as image", "as an image", "to image"]);
     let is_infra = contains_any(&low, &["memory", "remember", "schema", "database", "postgres", "table", "system", "health", "cpu", "redis", "disk", "plan"]);
     let is_docs_ext = contains_any(&low, &[
         "xlsx", "xls", "excel", "spreadsheet", "csv", "tsv", "pptx", "powerpoint", "slide",
@@ -515,7 +515,10 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
         "attached", "attachment", "uploaded", "file", "wav", "mp3", "mp4", "video",
     ]);
     let is_web = contains_any(&low, &["web search", "search the web", "internet", "online", "webpage", "website", "url", "http://", "https://", "web fetch"]);
-    let is_image_gen = contains_any(&low, &["generate image", "generate an image", "create image", "create an image", "make image", "make an image", "draw ", "illustration", "poster", "artwork", "generate photo", "create picture", "generate picture", "image of "]);
+    let has_img_word = contains_any(&low, &["image", "img", "png", "jpg", "picture", "photo", "poster", "illustration", "artwork", "diagram"]);
+    let has_gen_verb = contains_any(&low, &["generate", "create", "make", "render", "draw", "export", "convert", "turn into", "show", "give", "send", "only in", "as a", "as an"]);
+    let is_image_gen = (has_img_word && has_gen_verb)
+        || contains_any(&low, &["in image", "as image", "as an image", "to image", "as png", "as jpg", "image of ", "draw ", "poster", "artwork"]);
     let is_lab = contains_any(&low, &["lab", "creatinine", "glucose", "hb", "haemoglobin", "hemoglobin", "test", "culture", "cbc", "report", "order", "specimen", "mg/dl"]);
     let is_discharge = contains_any(&low, &["discharge", "summary", "discharged"]);
     let is_patient = contains_any(&low, &["patient", "uhid", "ip0", "find ", "who ", "his ", "her ", "profile", "detail", "journey", "timeline", "admission", "admitted", "op visit", "visited", "how many time", "abha", "relation", "phone", "mobile", "whatsapp", "father", "husband", "wife", "mother", "address", "year"]);
@@ -628,7 +631,8 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
         chosen.extend(["read_xlsx", "read_pptx", "read_scanned_pdf", "image_ocr", "speech_to_text", "video_transcribe", "text_to_speech"]);
     }
     if is_image_gen {
-        chosen.insert(0, "image_generate");
+        chosen.insert(0, "export_data");
+        chosen.insert(1, "image_generate");
     }
     if is_web {
         chosen.extend(["web_search", "web_fetch"]);
