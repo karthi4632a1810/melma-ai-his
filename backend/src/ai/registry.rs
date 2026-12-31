@@ -402,7 +402,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
         // ─── L/M/N/O/R/S External Integrations (live handlers; optional credentials via env) ──
         t("web_search", "web", "web_search", "Search public web sources (DuckDuckGo). Never include patient identifiers in the query.", json!({"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","description":"Max results (default 8, max 15)"}},"required":["query"]}), ALL, false),
         t("web_fetch", "web", "web_fetch", "Fetch and extract visible text from a public webpage. Blocks private/local/metadata hosts; optional WEB_FETCH_ALLOWLIST.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}), ALL, false),
-        t("image_generate", "image", "image_generate", "Generate images via configured OpenAI-compatible image provider (IMAGE_GEN_BASE_URL / IMAGE_GEN_API_KEY).", json!({"type":"object","properties":{"prompt":{"type":"string"},"size":{"type":"string","description":"e.g. 1024x1024"}},"required":["prompt"]}), ALL, false),
+        t("image_generate", "image", "image_generate", "Generate an image via Cloudflare Workers AI (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN) or OpenAI-compatible image endpoint (IMAGE_GEN_BASE_URL + IMAGE_GEN_API_KEY).", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Detailed image prompt"},"size":{"type":"string","description":"e.g. 1024x1024 or 512x512 (flux-1-schnell outputs 1024x1024)"}},"required":["prompt"]}), ALL, false),
         t("image_ocr", "image", "image_ocr", "OCR text extraction from uploaded images using the configured vision AI provider.", file_input_schema(json!({})), ALL, true),
         t("speech_to_text", "audio", "speech_to_text", "Transcribe audio recordings via Sarvam AI (SARVAM_API_URL/SARVAM_API_KEY) or Whisper on the configured provider.", file_input_schema(json!({"audio_base64":{"type":"string"},"language":{"type":"string","description":"Optional ISO language code e.g. ta-IN"},"model":{"type":"string"}})), CLINICAL, true),
         t("text_to_speech", "audio", "text_to_speech", "Convert text replies to spoken WAV audio via Sarvam AI (SARVAM_API_URL / SARVAM_API_KEY).", json!({"type":"object","properties":{"text":{"type":"string"},"language_code":{"type":"string","description":"e.g. ta-IN or en-IN (default en-IN)"},"speaker":{"type":"string","description":"e.g. anushka"},"pace":{"type":"number"}},"required":["text"]}), ALL, false),
@@ -515,6 +515,7 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
         "attached", "attachment", "uploaded", "file", "wav", "mp3", "mp4", "video",
     ]);
     let is_web = contains_any(&low, &["web search", "search the web", "internet", "online", "webpage", "website", "url", "http://", "https://", "web fetch"]);
+    let is_image_gen = contains_any(&low, &["generate image", "generate an image", "create image", "create an image", "make image", "make an image", "draw ", "illustration", "poster", "artwork", "generate photo", "create picture", "generate picture", "image of "]);
     let is_lab = contains_any(&low, &["lab", "creatinine", "glucose", "hb", "haemoglobin", "hemoglobin", "test", "culture", "cbc", "report", "order", "specimen", "mg/dl"]);
     let is_discharge = contains_any(&low, &["discharge", "summary", "discharged"]);
     let is_patient = contains_any(&low, &["patient", "uhid", "ip0", "find ", "who ", "his ", "her ", "profile", "detail", "journey", "timeline", "admission", "admitted", "op visit", "visited", "how many time", "abha", "relation", "phone", "mobile", "whatsapp", "father", "husband", "wife", "mother", "address", "year"]);
@@ -625,6 +626,9 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
     }
     if is_docs_ext {
         chosen.extend(["read_xlsx", "read_pptx", "read_scanned_pdf", "image_ocr", "speech_to_text", "video_transcribe", "text_to_speech"]);
+    }
+    if is_image_gen {
+        chosen.insert(0, "image_generate");
     }
     if is_web {
         chosen.extend(["web_search", "web_fetch"]);

@@ -5,6 +5,7 @@ import { sanitizeHisHtml } from "../lib/sanitize";
 import { downloadExportFile, generateCustomExport } from "../lib/api";
 import { EXPORT_FORMATS, ExportModal, extractCardRows, type ExportFormat } from "./ExportModal";
 import { ReportPreviewModal, type ReportPreviewTarget } from "./ReportPreviewModal";
+import { MessageAttachmentList } from "./AttachmentChip";
 
 function FlagBadge({ flag }: { flag?: string | null }) {
   if (!flag) return null;
@@ -29,6 +30,41 @@ export function StructuredHospitalCard({
   const [reportTarget, setReportTarget] = useState<ReportPreviewTarget | null>(null);
 
   if (!card || !card.type) return null;
+
+  // Generated image card emitted by Melma's image_generate tool (supports full-screen preview).
+  if (card.type === "generated_image" && card.data) {
+    const d = card.data;
+    return (
+      <Card className="overflow-hidden border-accent/40 p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-ink">
+            {card.resultNumber && <Badge tone="accent">#{card.resultNumber}</Badge>}
+            <span>Generated image</span>
+            {d.size && <Badge tone="neutral">{d.size}</Badge>}
+          </div>
+          {d.model && <span className="truncate text-[10.5px] text-subtle">{d.model}</span>}
+        </div>
+        <MessageAttachmentList
+          align="start"
+          items={[
+            {
+              id: d.id,
+              original_name: d.original_name || "generated.jpg",
+              mime_type: d.mime_type || "image/jpeg",
+              size_bytes: Number(d.size_bytes || 0),
+              download_url: d.download_url,
+              is_image: true,
+            },
+          ]}
+        />
+        {d.prompt && (
+          <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted" title={d.prompt}>
+            {d.prompt}
+          </p>
+        )}
+      </Card>
+    );
+  }
 
   // Dedicated downloadable export file card emitted by Melma's export_data tool.
   if (card.type === "export_file" && card.data) {

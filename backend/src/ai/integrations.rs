@@ -1540,20 +1540,141 @@ pub async fn text_to_speech(
 
 // ─── Image generation ────────────────────────────────────────────────────────
 
+/// Parses `"WxH"` dimensions (e.g. `"1024x1024"`) clamped safely for image generation models.
+fn parse_image_size(size: Option<&str>) -> (u32, u32) {
+    if let Some(s) = size {
+        let lower = s.trim().to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('x').collect();
+        if parts.len() == 2 {
+            if let (Ok(w), Ok(h)) = (parts[0].trim().parse::<u32>(), parts[1].trim().parse::<u32>()) {
+                return (w.clamp(256, 2048), h.clamp(256, 2048));
+            }
+        }
+    }
+    (1024, 1024)
+}
+
+/// Detects PNG vs JPEG from decoded image bytes.
+pub fn sniff_generated_image_mime(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("image/png", "png")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        ("image/jpeg", "jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else {
+        ("image/jpeg", "jpg")
+    }
+}
+
 pub async fn generate_image(prompt: &str, size: Option<&str>) -> Result<Value, String> {
     if prompt.trim().is_empty() {
         return Err("Missing required 'prompt' argument.".into());
     }
-    let (Some(base), Some(key)) = (env_opt("IMAGE_GEN_BASE_URL"), env_opt("IMAGE_GEN_API_KEY")) else {
-        return Err("Image generation is not configured. Set IMAGE_GEN_BASE_URL, IMAGE_GEN_API_KEY and optional IMAGE_GEN_MODEL.".into());
-    };
-    let model = env_opt("IMAGE_GEN_MODEL").unwrap_or_else(|| "gpt-image-1".into());
-    let size = size.unwrap_or("1024x1024");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
-    let body = json!({ "model": model, "prompt": prompt, "n": 1, "size": size, "response_format": "b64_json" });
+
+    // Preferred when configured: Cloudflare Workers AI (free tier: 10,000 Neurons/day).
+    if let Some(cf_token) = env_opt("CLOUDFLARE_API_TOKEN") {
+        let Some(cf_account) = env_opt("CLOUDFLARE_ACCOUNT_ID") else {
+            return Err("CLOUDFLARE_API_TOKEN is set, but CLOUDFLARE_ACCOUNT_ID is missing. Add your 32-character Cloudflare Account ID in .env and restart the backend.".into());
+        };
+        let model = env_opt("CLOUDFLARE_IMAGE_MODEL")
+            .unwrap_or_else(|| "@cf/black-forest-labs/flux-1-schnell".into());
+        let steps: u32 = env_opt("CLOUDFLARE_IMAGE_STEPS")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let (w, h) = parse_image_size(size);
+        let url = format!("https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/run/{model}");
+
+        let is_schnell = model.contains("flux-1-schnell");
+        let reported_size = if is_schnell { "1024x1024".to_string() } else { format!("{w}x{h}") };
+        let resp = if is_schnell {
+            let body = json!({ "prompt": prompt.trim(), "steps": steps });
+            client.post(&url).bearer_auth(&cf_token).json(&body).send().await
+        } else if model.contains("flux-2") {
+            let boundary = format!("----aphcf{}", Uuid::new_v4().simple());
+            let mut fields = vec![
+                ("prompt", prompt.trim().to_string()),
+                ("width", w.to_string()),
+                ("height", h.to_string()),
+            ];
+            if !model.contains("klein") {
+                fields.push(("steps", steps.to_string()));
+            }
+            let body = multipart_body(&boundary, &fields, None);
+            client
+                .post(&url)
+                .bearer_auth(&cf_token)
+                .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                .body(body)
+                .send()
+                .await
+        } else {
+            let body = json!({
+                "prompt": prompt.trim(),
+                "width": w,
+                "height": h,
+                "num_steps": steps.min(20),
+            });
+            client.post(&url).bearer_auth(&cf_token).json(&body).send().await
+        }
+        .map_err(|e| format!("Cloudflare Workers AI request failed: {e}"))?;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if content_type.starts_with("image/") && status.is_success() {
+            let raw = resp.bytes().await.map_err(|e| format!("Failed reading image bytes: {e}"))?;
+            let (mime, ext) = sniff_generated_image_mime(&raw);
+            return Ok(json!({
+                "provider": "cloudflare",
+                "model": model,
+                "size": reported_size,
+                "steps": steps,
+                "mime_type": mime,
+                "ext": ext,
+                "image_base64": b64_encode(&raw),
+            }));
+        }
+
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() || val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(format!("Cloudflare Workers AI HTTP {status}: {val}"));
+        }
+        let b64 = val
+            .get("result")
+            .and_then(|r| r.get("image"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Cloudflare Workers AI returned no image data.".to_string())?;
+        let decoded = b64_decode(b64).unwrap_or_default();
+        let (mime, ext) = sniff_generated_image_mime(&decoded);
+        return Ok(json!({
+            "provider": "cloudflare",
+            "model": model,
+            "size": reported_size,
+            "steps": steps,
+            "mime_type": mime,
+            "ext": ext,
+            "image_base64": b64,
+        }));
+    }
+
+    // Fallback: OpenAI-compatible image generation endpoint.
+    let (Some(base), Some(key)) = (env_opt("IMAGE_GEN_BASE_URL"), env_opt("IMAGE_GEN_API_KEY")) else {
+        return Err("Image generation is not configured. Set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (or IMAGE_GEN_BASE_URL + IMAGE_GEN_API_KEY).".into());
+    };
+    let model = env_opt("IMAGE_GEN_MODEL").unwrap_or_else(|| "gpt-image-1".into());
+    let size_str = size.unwrap_or("1024x1024");
+    let body = json!({ "model": model, "prompt": prompt, "n": 1, "size": size_str, "response_format": "b64_json" });
     let resp = client
         .post(format!("{}/images/generations", base.trim_end_matches('/')))
         .bearer_auth(&key)
@@ -1568,8 +1689,11 @@ pub async fn generate_image(prompt: &str, size: Option<&str>) -> Result<Value, S
     }
     let item = val.get("data").and_then(|d| d.as_array()).and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
     Ok(json!({
+        "provider": "openai_compat",
         "model": model,
-        "size": size,
+        "size": size_str,
+        "mime_type": "image/png",
+        "ext": "png",
         "image_url": item.get("url").cloned().unwrap_or(Value::Null),
         "image_base64": item.get("b64_json").cloned().unwrap_or(Value::Null)
     }))
