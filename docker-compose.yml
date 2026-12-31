@@ -160,6 +160,9 @@ services:
       STT_BASE_URL: ${STT_BASE_URL:-}
       STT_API_KEY: ${STT_API_KEY:-}
       STT_MODEL: ${STT_MODEL:-whisper-large-v3-turbo}
+      TINYASR_URL: ${TINYASR_URL:-http://tinyasr:8090}
+      TINYASR_DEFAULT_LANG: ${TINYASR_DEFAULT_LANG:-ta}
+      TINYASR_BEAM: ${TINYASR_BEAM:-4}
       MINIO_ENDPOINT: http://minio:9000
       MINIO_PUBLIC_ENDPOINT: http://127.0.0.1:${MINIO_PORT:-6022}
       MINIO_BUCKET: ${MINIO_BUCKET:-aph-chat-attachments}
@@ -185,6 +188,26 @@ services:
     mem_limit: 128m
     cpus: 0.5
     pids_limit: 64
+    networks:
+      - aph_internal
+
+  tinyasr:
+    build:
+      context: ./services/tinyasr
+      dockerfile: Dockerfile
+    container_name: aph-his-tinyasr
+    restart: unless-stopped
+    environment:
+      PORT: "8090"
+      TINYASR_DIR: /tinyasr
+      TINYASR_MODEL: ${TINYASR_MODEL:-ta-te-kn-ml.tzf.gz}
+      TINYASR_DEFAULT_LANG: ${TINYASR_DEFAULT_LANG:-ta}
+      TINYASR_BEAM: ${TINYASR_BEAM:-4}
+    volumes:
+      - "${TINYASR_DIR:-/mnt/ZORO/KARTHI APPS/tinyasr}:/tinyasr:ro"
+    mem_limit: 512m
+    cpus: 2.0
+    pids_limit: 100
     networks:
       - aph_internal
 

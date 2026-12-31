@@ -404,7 +404,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
         t("web_fetch", "web", "web_fetch", "Fetch and extract visible text from a public webpage. Blocks private/local/metadata hosts; optional WEB_FETCH_ALLOWLIST.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}), ALL, false),
         t("image_generate", "image", "image_generate", "Generate CREATIVE/ILLUSTRATIVE images only via Cloudflare Workers AI (posters, artwork, scenes, logos). NEVER use for patient details, lab reports, discharge summaries, or hospital tables — use export_data with format='png' instead.", json!({"type":"object","properties":{"prompt":{"type":"string","description":"Detailed creative image prompt (no patient PHI)"},"size":{"type":"string","description":"e.g. 1024x1024 (flux-1-schnell outputs 1024x1024)"}},"required":["prompt"]}), ALL, false),
         t("image_ocr", "image", "image_ocr", "OCR text extraction from uploaded images using the configured vision AI provider.", file_input_schema(json!({})), ALL, true),
-        t("speech_to_text", "audio", "speech_to_text", "Transcribe audio recordings via Sarvam AI (SARVAM_API_URL/SARVAM_API_KEY) or Whisper on the configured provider.", file_input_schema(json!({"audio_base64":{"type":"string"},"language":{"type":"string","description":"Optional ISO language code e.g. ta-IN"},"model":{"type":"string"}})), CLINICAL, true),
+        t("speech_to_text", "audio", "speech_to_text", "Transcribe audio recordings locally via tinyasr (Tamil/Telugu/Kannada/Malayalam + inline English) with Sarvam AI / Groq Whisper fallback.", file_input_schema(json!({"audio_base64":{"type":"string"},"language":{"type":"string","description":"Optional ISO language code e.g. ta, ta-IN, te, kn, ml"},"model":{"type":"string"}})), CLINICAL, true),
         t("text_to_speech", "audio", "text_to_speech", "Convert text replies to spoken WAV audio via Sarvam AI (SARVAM_API_URL / SARVAM_API_KEY).", json!({"type":"object","properties":{"text":{"type":"string"},"language_code":{"type":"string","description":"e.g. ta-IN or en-IN (default en-IN)"},"speaker":{"type":"string","description":"e.g. anushka"},"pace":{"type":"number"}},"required":["text"]}), ALL, false),
         t("video_transcribe", "video", "speech_to_text", "Transcribe audio from video files (mp4/webm/m4a sent to the configured speech provider; no FFmpeg needed).", file_input_schema(json!({"video_base64":{"type":"string"},"language":{"type":"string"}})), CLINICAL, true),
         ext("browser_open", "browser", "Automated Playwright browser control.", "unsupported", "Playwright not bundled in backend container; use web_fetch for public pages", true),
@@ -511,8 +511,8 @@ pub fn select_openai_tools_for_query(query: &str, extra_names: &HashSet<String>)
     let is_docs_ext = contains_any(&low, &[
         "xlsx", "xls", "excel", "spreadsheet", "csv", "tsv", "pptx", "powerpoint", "slide",
         "docx", "doc ", "word doc", "odt", "rtf", "ocr", "scanned", "image text", "image",
-        "photo", "picture", "screenshot", "transcribe", "audio", "voice", "speech", "read pdf",
-        "attached", "attachment", "uploaded", "file", "wav", "mp3", "mp4", "video",
+        "photo", "picture", "screenshot", "transcribe", "transcript", "translate", "audio", "voice", "recording", "speech", "read pdf",
+        "attached", "attachment", "uploaded", "file", "wav", "mp3", "m4a", "ogg", "mp4", "video",
     ]);
     let is_web = contains_any(&low, &["web search", "search the web", "internet", "online", "webpage", "website", "url", "http://", "https://", "web fetch"]);
     let has_img_word = contains_any(&low, &["image", "img", "png", "jpg", "picture", "photo", "poster", "illustration", "artwork", "diagram"]);

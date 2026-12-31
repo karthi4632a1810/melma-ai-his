@@ -201,9 +201,40 @@ pub async fn run_agent(
             }
 
             if text_opt.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true)
-                && matches!(kind.as_str(), "image" | "pdf")
+                && matches!(kind.as_str(), "image" | "pdf" | "audio")
             {
                 if let Ok(bytes) = state.storage.get_object(&object_key).await {
+                    // For audio attachments, auto-transcribe via tinyasr (or configured STT fallback)
+                    // and cache the transcript in Postgres so follow-up prompts work instantaneously.
+                    if kind == "audio" {
+                        emit("status", json!({ "label": "Transcribing audio with tinyasr", "step": "attachments" })).await;
+                        let stt_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            crate::ai::integrations::transcribe_audio(&state, &bytes, &orig_name, &mime_type, None, None),
+                        )
+                        .await;
+                        match stt_res {
+                            Ok(Ok(val)) => {
+                                let transcript = val.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                if !transcript.is_empty() {
+                                    let _ = sqlx::query("UPDATE ai_attachments SET extracted_text = $2 WHERE id = $1")
+                                        .bind(att_id)
+                                        .bind(&transcript)
+                                        .execute(&state.db)
+                                        .await;
+                                    text_opt = Some(transcript);
+                                } else {
+                                    ocr_note = Some("No speech was detected in the audio file.".into());
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                ocr_note = Some(format!("Audio transcription failed: {e}"));
+                            }
+                            Err(_) => {
+                                ocr_note = Some("Audio transcription timed out.".into());
+                            }
+                        }
+                    } else {
                     // For PDFs, try fast exact UTF-8 `pdftotext` before calling vision OCR.
                     if kind == "pdf" {
                         if let Ok(pdf_txt) = crate::ai::integrations::extract_pdf_text(&bytes) {
@@ -246,6 +277,7 @@ pub async fn run_agent(
                                 ocr_note = Some("Automatic OCR timed out; file is saved for download.".into());
                             }
                         }
+                    }
                     }
                 }
             }

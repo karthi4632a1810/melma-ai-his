@@ -1395,7 +1395,67 @@ pub async fn transcribe_audio(
     let boundary = format!("----aph{}", Uuid::new_v4().simple());
     let file_mime = if mime.is_empty() { "application/octet-stream" } else { mime };
 
-    // Preferred: Sarvam AI speech-to-text when configured.
+    // Preferred #1: local offline tinyasr WASM microservice (Tamil/Telugu/Kannada/Malayalam + inline English).
+    if let Some(tiny_base) = env_opt("TINYASR_URL") {
+        let mut fields = Vec::new();
+        let default_lang = env_opt("TINYASR_DEFAULT_LANG").unwrap_or_else(|| "ta".to_string());
+        let chosen_lang = language.unwrap_or(&default_lang);
+        if !chosen_lang.trim().is_empty() {
+            fields.push(("language", chosen_lang.to_string()));
+        }
+        if let Some(beam) = env_opt("TINYASR_BEAM") {
+            fields.push(("beam", beam));
+        }
+        let body = multipart_body(&boundary, &fields, Some(("file", &safe_name, file_mime, bytes)));
+        let url = format!("{}/transcribe", tiny_base.trim_end_matches('/'));
+        match client
+            .post(&url)
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let val: Value = resp.json().await.unwrap_or(Value::Null);
+                let text = val
+                    .get("text")
+                    .or_else(|| val.get("transcript"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    return Ok(json!({
+                        "provider": "tinyasr",
+                        "model": val.get("model").cloned().unwrap_or(json!("ta-te-kn-ml")),
+                        "language": val.get("language").cloned().unwrap_or(json!(chosen_lang)),
+                        "duration_sec": val.get("duration_sec").cloned().unwrap_or(Value::Null),
+                        "latency_ms": val.get("latency_ms").cloned().unwrap_or(Value::Null),
+                        "rtf": val.get("rtf").cloned().unwrap_or(Value::Null),
+                        "text": text
+                    }));
+                }
+                tracing::warn!("tinyasr returned an empty transcript for {safe_name}");
+            }
+            Ok(resp) => {
+                let st = resp.status();
+                let detail = resp.text().await.unwrap_or_default();
+                tracing::warn!("tinyasr HTTP {st}: {}", detail.chars().take(240).collect::<String>());
+                // If no fallback STT provider is configured, surface tinyasr's real error cleanly.
+                if env_opt("SARVAM_API_URL").is_none() && env_opt("STT_BASE_URL").is_none() && !state.config.ai_providers.iter().any(|p| p.base_url.contains("groq")) {
+                    return Err(format!("tinyasr HTTP {st}: {}", detail.chars().take(240).collect::<String>()));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("tinyasr unreachable at {url}: {e}");
+                if env_opt("SARVAM_API_URL").is_none() && env_opt("STT_BASE_URL").is_none() && !state.config.ai_providers.iter().any(|p| p.base_url.contains("groq")) {
+                    return Err(format!("tinyasr service unreachable: {e}"));
+                }
+            }
+        }
+    }
+
+    // Preferred #2: Sarvam AI speech-to-text when configured.
     if let (Some(base), Some(key)) = (env_opt("SARVAM_API_URL"), env_opt("SARVAM_API_KEY")) {
         let model = model_opt.unwrap_or("saarika:v2.5");
         let mut fields = vec![("model", model.to_string())];
@@ -1425,20 +1485,19 @@ pub async fn transcribe_audio(
         return Ok(json!({ "provider": "sarvam", "text": text, "language": language }));
     }
 
-    // Fallback: OpenAI-compatible Whisper endpoint (Groq or other configured provider).
+    // Fallback: OpenAI-compatible Whisper endpoint (explicit STT_BASE_URL or Groq only — skip providers without /audio/transcriptions).
     let mut candidates: Vec<(String, String, String)> = Vec::new();
     for p in &state.config.ai_providers {
-        if !p.api_key.is_empty() && !p.base_url.is_empty() {
+        if !p.api_key.is_empty() && p.base_url.contains("groq") {
             candidates.push((p.base_url.clone(), p.api_key.clone(), p.model.clone()));
         }
     }
-    candidates.sort_by_key(|(base, _, _)| if base.contains("groq") { 0 } else { 1 });
     // Also allow explicit STT_BASE_URL / STT_API_KEY.
     if let (Some(base), Some(key)) = (env_opt("STT_BASE_URL"), env_opt("STT_API_KEY")) {
         candidates.insert(0, (base, key, String::new()));
     }
     if candidates.is_empty() {
-        return Err("Speech recognition is not configured. Set SARVAM_API_URL/SARVAM_API_KEY or configure a GROQ_API_KEY provider.".into());
+        return Err("Speech recognition is not configured. Ensure tinyasr is running (TINYASR_URL), or set SARVAM_API_URL/SARVAM_API_KEY or STT_BASE_URL/GROQ_API_KEY.".into());
     }
     let model = model_opt
         .map(String::from)
