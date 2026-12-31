@@ -316,10 +316,10 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
 
         // ─── K. File & Document Intelligence (real pure-Rust exports + external OCR) ───
         t("document_search", "documents", "document_search", "Search indexed hospital AI knowledge documents using PostgreSQL FTS.", json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}), ALL, false),
-        t("export_data", "documents", "export_data", "Export ANY retrieved result card (#1, #2, ...) or custom JSON rows as pdf, xlsx (excel), docx (word/docs), csv, json, txt (plain text), or xml. Supports custom column selection/order/renaming and custom date/time format patterns (e.g. 'YYYY-MM-DD HH:mm', 'DD-MM-YY', 'DD HH:mm', 'DD-MM-YYYY hh:mm A', 'india', 'india_12h').", json!({
+        t("export_data", "documents", "export_data", "Export ANY retrieved result card (#1, #2, ...) or custom JSON rows as pdf, png (exact readable image card — use for patient/hospital data as an image!), xlsx (excel), docx (word/docs), csv, json, txt (plain text), or xml. Supports custom column selection/order/renaming and custom date/time format patterns (e.g. 'YYYY-MM-DD HH:mm', 'DD-MM-YY', 'DD HH:mm', 'DD-MM-YYYY hh:mm A', 'india', 'india_12h').", json!({
             "type": "object",
             "properties": {
-                "format": { "type": "string", "enum": ["pdf", "xlsx", "excel", "docx", "word", "doc", "docs", "csv", "json", "txt", "xml"], "description": "Output file format" },
+                "format": { "type": "string", "enum": ["pdf", "png", "image", "jpg", "xlsx", "excel", "docx", "word", "doc", "docs", "csv", "json", "txt", "xml"], "description": "Output file format ('png' or 'image' renders an exact readable PNG image card locally)" },
                 "title": { "type": "string", "description": "Document title / filename base" },
                 "result_numbers": { "type": "array", "items": { "type": "integer" }, "description": "Card numbers like [1] or [1, 2]; omit or [] for all results in this chat" },
                 "columns": {
