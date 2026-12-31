@@ -107,7 +107,7 @@ function createEngine() {
   function frameDb(seg, winMs = 30) {
     const win = Math.max(1, Math.round((SAMPLE_RATE * winMs) / 1000));
     const nf = Math.floor(seg.length / win);
-    if (nf === 0) return { nf: 0, db: [], floor: -90 };
+    if (nf === 0) return { win, nf: 0, db: [], floor: -90 };
     const db = new Float32Array(nf);
     for (let i = 0; i < nf; i++) {
       let sum = 0;
@@ -120,7 +120,7 @@ function createEngine() {
     }
     const sorted = Array.from(db).sort((a, b) => a - b);
     const floor = sorted[Math.floor(nf * 0.1)] ?? -90;
-    return { nf, db, floor };
+    return { win, nf, db, floor };
   }
 
   function activeSpeechSec(seg, startSec, endSec) {
@@ -165,16 +165,103 @@ function createEngine() {
     return words;
   }
 
-  function transcribeSegment(seg, lang, beam, offsetSec = 0, depth = 0) {
-    const raw = runOnce(seg, lang, beam);
-    const durSec = seg.length / SAMPLE_RATE;
-    if (depth >= 2 || durSec < 3.5 || !raw.length) {
-      return raw.map((w) => ({
-        ...w,
-        start: typeof w.start === "number" ? w.start + offsetSec : w.start,
-        end: typeof w.end === "number" ? w.end + offsetSec : w.end,
-      }));
+  function splitOnSilence(audio, minLenSec = 5, maxLenSec = 12, winMs = 30) {
+    const { win, nf, db, floor } = frameDb(audio, winMs);
+    if (nf === 0 || audio.length <= maxLenSec * SAMPLE_RATE) {
+      return [{ start: 0, end: audio.length }];
     }
+    const silThr = Math.min(-32, Math.max(floor + 10, -50));
+    const minSilFrames = Math.max(4, Math.round(200 / winMs));
+    const maxF = Math.round((maxLenSec * SAMPLE_RATE) / win);
+    const minF = Math.round((minLenSec * SAMPLE_RATE) / win);
+    const chunks = [];
+    let cur = 0;
+    while (cur < nf) {
+      if (nf - cur <= maxF) {
+        chunks.push({ start: cur * win, end: audio.length });
+        break;
+      }
+      let bestIdx = -1;
+      let bestScore = -1e9;
+      let runStart = -1;
+      const searchEnd = Math.min(nf, cur + maxF);
+      for (let f = cur + minF; f <= searchEnd; f++) {
+        const isSil = f < searchEnd && db[f] < silThr;
+        if (isSil && runStart === -1) runStart = f;
+        else if (!isSil && runStart !== -1) {
+          const runLen = f - runStart;
+          if (runLen >= minSilFrames) {
+            const mid = Math.floor((runStart + f) / 2);
+            const score = runLen * 1.5 + (mid - cur) * 0.05;
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = mid;
+            }
+          }
+          runStart = -1;
+        }
+      }
+      if (bestIdx === -1) {
+        let minDb = 1e9;
+        for (let f = cur + minF; f < searchEnd; f++) {
+          if (db[f] < minDb) {
+            minDb = db[f];
+            bestIdx = f;
+          }
+        }
+      }
+      if (bestIdx <= cur) {
+        bestIdx = Math.min(nf, cur + maxF);
+      }
+      chunks.push({ start: cur * win, end: bestIdx * win });
+      cur = bestIdx;
+    }
+    return chunks;
+  }
+
+  function shiftWords(raw, offsetSec) {
+    return raw.map((w) => ({
+      ...w,
+      start: typeof w.start === "number" ? w.start + offsetSec : w.start,
+      end: typeof w.end === "number" ? w.end + offsetSec : w.end,
+    }));
+  }
+
+  function transcribeSegment(seg, lang, beam, offsetSec = 0, depth = 0) {
+    const durSec = seg.length / SAMPLE_RATE;
+    const raw = runOnce(seg, lang, beam);
+    if (depth >= 2 || durSec < 3.5) {
+      return shiftWords(raw, offsetSec);
+    }
+
+    // If tinyasr returned zero words for a long active-speech segment, split it smaller and retry.
+    if (!raw.length) {
+      if (durSec > 6.0 && activeSpeechSec(seg, 0, durSec) >= 1.5) {
+        const subChunks = splitOnSilence(seg, 2.5, Math.min(6, Math.max(3, durSec / 2)), 30);
+        if (subChunks.length > 1) {
+          const recovered = [];
+          for (const sc of subChunks) {
+            recovered.push(
+              ...transcribeSegment(
+                seg.subarray(sc.start, sc.end),
+                lang,
+                beam,
+                offsetSec + sc.start / SAMPLE_RATE,
+                depth + 1
+              )
+            );
+          }
+          return recovered;
+        }
+        const mid = Math.floor(seg.length / 2);
+        return [
+          ...transcribeSegment(seg.subarray(0, mid), lang, beam, offsetSec, depth + 1),
+          ...transcribeSegment(seg.subarray(mid), lang, beam, offsetSec + mid / SAMPLE_RATE, depth + 1),
+        ];
+      }
+      return [];
+    }
+
     const gaps = [];
     let prev = 0;
     for (let i = 0; i <= raw.length; i++) {
@@ -184,11 +271,7 @@ function createEngine() {
       }
       if (i < raw.length && typeof raw[i].end === "number" && raw[i].end > prev) prev = raw[i].end;
     }
-    const shifted = raw.map((w) => ({
-      ...w,
-      start: typeof w.start === "number" ? w.start + offsetSec : w.start,
-      end: typeof w.end === "number" ? w.end + offsetSec : w.end,
-    }));
+    const shifted = shiftWords(raw, offsetSec);
     if (!gaps.length) return shifted;
 
     const merged = [];
@@ -198,7 +281,21 @@ function createEngine() {
       const s = Math.max(0, Math.floor(Math.max(0, g.startSec - 0.1) * SAMPLE_RATE));
       const e = Math.min(seg.length, Math.ceil(Math.min(durSec, g.endSec + 0.1) * SAMPLE_RATE));
       if (e - s > 8000) {
-        merged.push(...transcribeSegment(seg.subarray(s, e), lang, beam, offsetSec + s / SAMPLE_RATE, depth + 1));
+        const gapSeg = seg.subarray(s, e);
+        const gapBase = offsetSec + s / SAMPLE_RATE;
+        // Split oversized gaps so we never feed > 12s into tinyasr_file_push again.
+        const gapChunks = splitOnSilence(gapSeg, 3, 8, 30);
+        for (const gc of gapChunks) {
+          merged.push(
+            ...transcribeSegment(
+              gapSeg.subarray(gc.start, gc.end),
+              lang,
+              beam,
+              gapBase + gc.start / SAMPLE_RATE,
+              depth + 1
+            )
+          );
+        }
       }
       cursor = g.insertAt;
     }
@@ -220,7 +317,8 @@ function createEngine() {
       }
       out += w.text;
     }
-    return out.trim();
+    // Clean stray chunk-boundary trailing quote artifacts emitted by tinyasr (e.g. "இல்லை.'").
+    return out.replace(/([.!?])'(?=\s|$)/g, "$1").trim();
   }
 
   return {
@@ -228,10 +326,25 @@ function createEngine() {
     loadedMs,
     transcribe(f32Pcm, lang, beam) {
       const s0 = performance.now();
-      const words = transcribeSegment(f32Pcm, lang, beam, 0, 0);
+      // Split at natural pauses into <= 12s chunks to avoid tinyasr's bug where ~20s+ audio drops middle speech.
+      const chunks = splitOnSilence(f32Pcm, 5, 12, 30);
+      const words = [];
+      const segments = [];
+      for (const c of chunks) {
+        const offsetSec = c.start / SAMPLE_RATE;
+        const ws = transcribeSegment(f32Pcm.subarray(c.start, c.end), lang, beam, offsetSec, 0);
+        words.push(...ws);
+        const segText = joinWords(ws);
+        segments.push({
+          start_sec: +offsetSec.toFixed(2),
+          end_sec: +(c.end / SAMPLE_RATE).toFixed(2),
+          word_count: ws.filter((w) => w.text && w.text.trim()).length,
+          text: segText,
+        });
+      }
       const text = joinWords(words);
       const latencyMs = Math.round(performance.now() - s0);
-      return { text, words, latencyMs };
+      return { text, words, chunks: chunks.length, segments, latencyMs };
     },
   };
 }
@@ -404,7 +517,7 @@ const server = http.createServer(async (req, res) => {
 
       const job = queue.then(() => engine.transcribe(pcm, lang, beam));
       queue = job.catch(() => {});
-      const { text, words, latencyMs } = await job;
+      const { text, words, chunks, segments, latencyMs } = await job;
 
       return sendJson(res, 200, {
         provider: "tinyasr",
@@ -412,11 +525,13 @@ const server = http.createServer(async (req, res) => {
         language: lang || "auto",
         beam,
         duration_sec: durationSec,
+        chunks,
         latency_ms: latencyMs,
         rtf: durationSec > 0 ? +(latencyMs / 1000 / durationSec).toFixed(3) : 0,
         text,
         transcript: text,
         word_count: words.filter((w) => w.text && w.text.trim()).length,
+        segments,
       });
     } catch (err) {
       return sendJson(res, 500, { error: err?.message || "tinyasr transcription failed." });
